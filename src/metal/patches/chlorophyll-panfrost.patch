@@ -227,7 +227,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..16fd1be 100644
+index b3a614e..0a15842 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -121,6 +121,17 @@ bg_ctx_init(void)
@@ -494,7 +494,7 @@ index b3a614e..16fd1be 100644
     if (win_start == 0) win_start = t_begin;
     uint64_t e = t_flushed - t_begin, w = t_waited - t_flushed;
     if (last_end && t_begin > last_end) gap += t_begin - last_end;
-@@ -1075,15 +1218,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1075,15 +1218,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     n++; draws += ndraw; enc += e; wait += w;
     if (e > enc_max) enc_max = e;
     if (w > wait_max) wait_max = w;
@@ -515,10 +515,28 @@ index b3a614e..16fd1be 100644
        win_start = t_waited; n = draws = enc = wait = gap = enc_max = wait_max = 0;
     }
 +   os_unfair_lock_unlock(&plk);
++}
++
++/*
++ * Loxy (1 Dec 2026, 956): CoreAnimation's backdrop blur starts by copying the framebuffer into a texture (a blit), and
++ * the copy came back EMPTY (trace: 95 of 134 backdrop captures all (0,0,0,0)) - every material black. The framebuffer is
++ * an IOSurface, imported more than once (a texture object for drawing, another for reading), and Panfrost tracks
++ * pending writes per resource, so the copy did not wait for the batch still drawing into the other import. Everything
++ * recorded so far is submitted before a copy out of an IOSurface; the kernel runs jobs in order, and the copy's own
++ * map/blit then sees the finished frame.
++ */
++static BOOL
++bg_flush_before_surface_copy(BGMTLDevice *dev, BGMTLTexture *src)
++{
++   if (src && [src iosurface]) {
++      struct rwa_fence *f = rwa_flush([dev rwa]);
++      if (f) rwa_fence_release([dev rwa], f);
++   }
++   return YES;
  }
  
  - (void)commit
-@@ -1095,6 +1242,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1095,6 +1260,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     _status = 2;   // Committed
     char why[512] = { 0 };
     bg_lock();
@@ -527,7 +545,7 @@ index b3a614e..16fd1be 100644
     for (BGWork *w in _work) {
        if (w->kind == BG_WORK_DISPATCH) {
           struct rwa_buffer *bufs[BG_MAX_BINDINGS] = { NULL };
-@@ -1169,8 +1318,48 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1169,8 +1336,48 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           /* A draw the runtime refuses is skipped and logged, and the rest of the command buffer still runs. Failing the
            * whole command buffer left the frame's later passes undrawn (the wallpaper area black or grey, stale wedges in
            * the poster editor) and counted towards the watchdog that switches Metal off. */
@@ -576,7 +594,16 @@ index b3a614e..16fd1be 100644
           // debugging (/private/var/tmp/bgmtl.dumpatt with the trace): colour 0 right after each blur-chain draw, before any
           // later draw of the pass touches it
           if (bg_trace() && w->color_count && w->color[0] && access("/private/var/tmp/bgmtl.dumpatt", F_OK) == 0 &&
-@@ -1210,12 +1399,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1194,7 +1401,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+       } else if (w->kind == BG_WORK_MIPMAPS) {
+          if (rwa_texture_generate_mipmaps([(BGMTLTexture *)w->dst rwaTexture]) != 0)
+             BG_LOG("blit: generateMipmapsForTexture: no mip chain made\n");
+-      } else if (w->kind == BG_WORK_TEXCOPY &&
++      } else if (w->kind == BG_WORK_TEXCOPY && bg_flush_before_surface_copy(dev, (BGMTLTexture *)w->src) &&
+                  rwa_texture_copy([(BGMTLTexture *)w->src rwaTexture], (unsigned)w->t_slevel, (unsigned)w->t_sslice,
+                                   (const unsigned[3]){ (unsigned)w->t_sorg[0], (unsigned)w->t_sorg[1], (unsigned)w->t_sorg[2] },
+                                   [(BGMTLTexture *)w->dst rwaTexture], (unsigned)w->t_dlevel, (unsigned)w->t_dslice,
+@@ -1210,12 +1417,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
              memmove((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, (uint8_t *)[(BGMTLBuffer *)w->src contents] + w->src_off, w->size);
           else
              memset((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, w->fill, w->size);
@@ -607,7 +634,7 @@ index b3a614e..16fd1be 100644
     dispatch_group_enter(_done);
     // In the compositor "scheduled" is reported only when the GPU has FINISHED: the render server hands a framebuffer to the
     // display from the scheduled notification / waitUntilScheduled, and this display path has no GPU write fence on the surface,
-@@ -1231,6 +1438,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1231,6 +1456,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        _status = 3;   // Scheduled
     struct rwa_fence *fence = _status != 5 ? rwa_flush([dev rwa]) : NULL;
     uint64_t t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -615,7 +642,7 @@ index b3a614e..16fd1be 100644
     bg_unlock();
     if (!defer_scheduled) {
        for (void (^h)(id) in _scheduled) h(self);
-@@ -1265,6 +1473,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1265,6 +1491,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           [self bgFailWith:[NSString stringWithUTF8String:w2] code:3];
        else
           _status = 4;   // Completed: the fence has been paid
@@ -628,7 +655,7 @@ index b3a614e..16fd1be 100644
        rwa_fence_release([dev rwa], fence);
        [self bgCompleteFrom:t_begin];
        dispatch_group_leave(_done);
-@@ -1285,6 +1499,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1285,6 +1517,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     // round trip per attachment per commit over 10 MB surfaces (the largest cost in the first Metal-compositor profiles).
     static int in_compositor = -1;
     if (in_compositor < 0) in_compositor = getenv("BGMTL_BB") != NULL;
@@ -648,7 +675,7 @@ index b3a614e..16fd1be 100644
     if (_status == 4 && !in_compositor) {
        NSMutableSet *written = nil;
        for (BGWork *w in _work)
-@@ -1413,6 +1640,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1413,6 +1658,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        }
     }
     [_presents removeAllObjects];
@@ -660,7 +687,7 @@ index b3a614e..16fd1be 100644
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
  }
-@@ -1472,6 +1704,9 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1472,6 +1722,9 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setSamplerState:(id)s atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _samplers[i] = s; if (i + 1 > _shigh) _shigh = (unsigned)i + 1; } }
  - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
  {
@@ -670,7 +697,7 @@ index b3a614e..16fd1be 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:length < 16 ? 16 : length options:0] autorelease];
     if (!b) { BG_LOG("setBytes: no buffer\n"); return; }
     [_scratch addObject:b];
-@@ -1588,6 +1823,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1588,6 +1841,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  
  // ---- texture / sampler / render pipeline ----------------------------------------------------------------------------
@@ -706,7 +733,7 @@ index b3a614e..16fd1be 100644
  @implementation BGMTLTexture
  + (void)load { ensure_protocol(self, "MTLTexture"); ensure_protocol(self, "MTLTextureImplementation"); }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d
-@@ -1602,7 +1866,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1602,7 +1884,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     self = [super init];
     if (!self) return nil;
     if (![device rwa] || !d) { [self release]; return nil; }
@@ -716,7 +743,7 @@ index b3a614e..16fd1be 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,11 +1880,51 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,11 +1898,51 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -768,7 +795,7 @@ index b3a614e..16fd1be 100644
     } else {
        bg_lock();
        _tex = rwa_texture_create([device rwa], &_shape, why, sizeof(why));
-@@ -1650,8 +1955,148 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,8 +1973,148 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -917,7 +944,7 @@ index b3a614e..16fd1be 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2120,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1675,16 +2138,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  - (struct rwa_texture *)rwaTexture
  {
@@ -964,7 +991,7 @@ index b3a614e..16fd1be 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1897,11 +2368,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,11 +2386,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -982,7 +1009,7 @@ index b3a614e..16fd1be 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:l < 16 ? 16 : l options:0] autorelease];
     if (b) { [_scratch addObject:b]; [self setFragmentBuffer:b offset:0 atIndex:i]; }
  }
-@@ -1951,8 +2428,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +2446,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
