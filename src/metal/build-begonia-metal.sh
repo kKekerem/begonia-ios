@@ -119,6 +119,10 @@ install_name_tool -id "@rpath/libOSMesa.8.dylib" "$BLD/src/gallium/targets/osmes
 # Prepare clean dylibs with @rpath install_names
 cp -f "$DRM_LINK/libdrm.2.dylib" "$OUT/bgmtl/libdrm.2.dylib"
 cp -f "$BLD/src/gallium/drivers/panfrost/libbgair.dylib" "$OUT/bgmtl/libbgair.dylib"
+# 1 Dec 2026: the symbol map of the unstripped library (strip does not move code), so a crash's libbgair offsets
+# (backboardd segv inside Panfrost from rwa_render_draw) can be named offline
+mkdir -p "$OUT/symbols"
+xcrun nm -n "$OUT/bgmtl/libbgair.dylib" > "$OUT/symbols/libbgair.nm.txt" 2>/dev/null || true
 xcrun strip -x "$OUT/bgmtl/libbgair.dylib"
 for rp in $(otool -l "$OUT/bgmtl/libbgair.dylib" | awk '/LC_RPATH/{f=1} f&&/path /{print $2; f=0}'); do
   install_name_tool -delete_rpath "$rp" "$OUT/bgmtl/libbgair.dylib" 2>/dev/null || true
