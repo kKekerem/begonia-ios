@@ -174,6 +174,58 @@ index ee2b232..12be514 100644
  int rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                       struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3]);
  /* Chlorophyll: generateMipmapsForTexture on the GPU, levels 1..last from level 0 (0 or -1). */
+diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
+index d36d906..75164b7 100644
+--- a/plugin/chlorophyll_plugin.m
++++ b/plugin/chlorophyll_plugin.m
+@@ -25,6 +25,23 @@
+ #include <mach-o/dyld.h>
+ #include <os/log.h>
+ 
++/*
++ * Loxy (1 Dec 2026, 955): each decision also as a line in /private/var/tmp/bgmtl-chl.log (where the process may write it;
++ * sandboxed ones cannot, which is fine), so the USB console's "tail" shows which processes got the GPU.
++ */
++#include <fcntl.h>
++#include <unistd.h>
++static void
++chl_filelog(const char *what)
++{
++   char line[256];
++   int n = snprintf(line, sizeof(line), "%s[%d]: %s\n", getprogname() ? getprogname() : "?", getpid(), what);
++   int fd = open("/private/var/tmp/bgmtl-chl.log", O_WRONLY | O_APPEND | O_CREAT, 0666);
++   if (fd >= 0) {
++      if (n > 0) (void)write(fd, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
++      close(fd);
++   }
++}
+ static os_log_t
+ chl_log(void)
+ {
+@@ -100,6 +117,7 @@ chl_refusal(unsigned *minor)
+    const char *why = chl_refusal(&minor);
+    if (why) {
+       os_log(chl_log(), "%{public}s[%d]: no device: %{public}s", getprogname() ? getprogname() : "?", getpid(), why);
++      chl_filelog(why);
+       return nil;
+    }
+    return [super allocWithZone:zone];
+@@ -116,6 +134,7 @@ chl_refusal(unsigned *minor)
+    self = [super initWithAcceleratorPort:port];
+    if (self && ![self rwa]) {
+       os_log(chl_log(), "%{public}s[%d]: no device: the GPU user client could not be opened (sandbox?)", name, getpid());
++      chl_filelog("no device: the GPU user client could not be opened (sandbox?)");
+       [self release];   /* fully initialized here: BGMTLDevice's own teardown, as bgmtl_create_device does */
+       return nil;
+    }
+@@ -136,6 +155,7 @@ chl_refusal(unsigned *minor)
+        */
+       setenv("CA_USE_CGTEXTUREDATA", "0", 0);
+       os_log(chl_log(), "%{public}s[%d]: Chlorophyll device made", name, getpid());
++      chl_filelog("Chlorophyll device made");
+    }
+    return self;
+ }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
 index b3a614e..16fd1be 100644
 --- a/src/bgmtl.m
