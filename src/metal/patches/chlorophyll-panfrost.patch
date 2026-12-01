@@ -206,6 +206,49 @@ index ee2b232..12be514 100644
  int rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                       struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3]);
  /* Chlorophyll: generateMipmapsForTexture on the GPU, levels 1..last from level 0 (0 or -1). */
+diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
+index 943d9ac..d5a0f24 100644
+--- a/inject/bgmtl_inject.m
++++ b/inject/bgmtl_inject.m
+@@ -24,6 +24,7 @@
+ #import <Foundation/Foundation.h>
+ #import <objc/runtime.h>
+ #include <dlfcn.h>
++#include <mach-o/dyld.h>
+ #include <execinfo.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -290,10 +291,30 @@ install_diag(void)
+    method_setImplementation(m, (IMP)bgmtl_dnrs);
+ }
+ 
++// Loxy (2 Dec 2026, 962): the load addresses of our images and the frameworks around them, for the kernel profiler's user
++// PCs (USB console "kprof": pc - base = the address in the image's nm map, symbols/libbgair.nm.txt / bgmtl-inject.nm.txt).
++static void
++log_images(void)
++{
++   char line[700];
++   size_t l = (size_t)snprintf(line, sizeof(line), "images:");
++   uint32_t n = _dyld_image_count();
++   for (uint32_t i = 0; i < n && l < sizeof(line) - 96; i++) {
++      const char *p = _dyld_get_image_name(i);
++      if (!p || !(strstr(p, "bgmtl") || strstr(p, "libbgair") || strstr(p, "libdrm") || strstr(p, "/QuartzCore") ||
++                  strstr(p, "/Metal.framework/Metal") || strstr(p, "/libsystem_platform") || strstr(p, "/libsystem_malloc")))
++         continue;
++      const char *b = strrchr(p, '/');
++      l += (size_t)snprintf(line + l, sizeof(line) - l, " %s=%p", b ? b + 1 : p, (const void *)_dyld_get_image_header(i));
++   }
++   ilog("%s", line);
++}
++
+ static void
+ bb_init(void)
+ {
+    g_bb = 1;
++   log_images();
+    if (exists(F_BB_OFF)) { ilog("backboardd: %s present, stock", F_BB_OFF); return; }
+    int crashtest = 0;
+    FILE *a = fopen(F_BB_ARM, "r");
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
 index d36d906..75164b7 100644
 --- a/plugin/chlorophyll_plugin.m

@@ -140,6 +140,8 @@ $CC -dynamiclib -o "$OUT/bgmtl/bgmtl-inject.dylib" "$WORK/bgmtl.o" "$WORK/bgmtl_
   -framework Foundation -framework Metal -framework IOSurface -Wl,-rpath,@loader_path
 # 26 Nov 2026: local symbols out (the installed copy is rewritten in place on the phone's HFS root and must fit the blocks
 # it already owns; ObjC method names and statics are most of __LINKEDIT)
+# 2 Dec 2026: its symbol map too (Chlorophyll's bgmtl.m lives here: the kernel profiler's user PCs, "images:" in bgmtl.log)
+xcrun nm -n "$OUT/bgmtl/bgmtl-inject.dylib" > "$OUT/symbols/bgmtl-inject.nm.txt" 2>/dev/null || true
 xcrun strip -x "$OUT/bgmtl/bgmtl-inject.dylib"
 
 # 4. Build Chlorophyll.bundle (/System/Library/Extensions/Chlorophyll.bundle)
