@@ -302,7 +302,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..d4c1a62 100644
+index b3a614e..67ed272 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -1196,7 +1196,7 @@ index b3a614e..d4c1a62 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1897,11 +2477,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,16 +2477,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1214,7 +1214,27 @@ index b3a614e..d4c1a62 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:l < 16 ? 16 : l options:0] autorelease];
     if (b) { [_scratch addObject:b]; [self setFragmentBuffer:b offset:0 atIndex:i]; }
  }
-@@ -1951,8 +2537,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+ - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _tex[i] = t; if (i + 1 > _thigh) _thigh = (unsigned)i + 1; } }
+ - (void)setFragmentSamplerState:(id)s atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _smp[i] = s; if (i + 1 > _shigh) _shigh = (unsigned)i + 1; } }
++// Loxy (2 Dec 2026, 962): CoreAnimation's blur and material passes bind their source texture and its sampler with one SPI
++// call. It was answered by the forwarding fallback with nothing ("UNIMPLEMENTED (answered zero): setFragmentTexture:
++// atTextureIndex:samplerState:atSamplerIndex:" in bgmtl.log), so those passes sampled an unbound texture: zero, i.e. no
++// blur and no material anywhere (Control Center platters invisible, the app switcher's backdrop sharp).
++- (void)setFragmentTexture:(id)t atTextureIndex:(NSUInteger)ti samplerState:(id)s atSamplerIndex:(NSUInteger)si
++{
++   [self setFragmentTexture:t atIndex:ti];
++   [self setFragmentSamplerState:s atIndex:si];
++}
++- (void)setFragmentTextures:(const id *)t withRange:(NSRange)r
++{ for (NSUInteger k = 0; k < r.length; k++) [self setFragmentTexture:t[k] atIndex:r.location + k]; }
++- (void)setFragmentSamplerStates:(const id *)s withRange:(NSRange)r
++{ for (NSUInteger k = 0; k < r.length; k++) [self setFragmentSamplerState:s[k] atIndex:r.location + k]; }
++- (void)setFragmentSamplerState:(id)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i
++{ (void)lo; (void)hi; [self setFragmentSamplerState:s atIndex:i]; }
+ - (void)setViewport:(MTLViewport)v
+ {
+    BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+@@ -1951,8 +2552,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
