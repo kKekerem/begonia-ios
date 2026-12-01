@@ -128,11 +128,12 @@ diff --git a/bsd/dev/begonia_autotest.c b/bsd/dev/begonia_autotest.c
 diff --git a/bsd/dev/begonia_drivers.h b/bsd/dev/begonia_drivers.h
 --- a/bsd/dev/begonia_drivers.h
 +++ b/bsd/dev/begonia_drivers.h
-@@ -34,6 +34,8 @@ void begonia_mali_unmap_range(uint64_t gpu_va, uint64_t size);
+@@ -34,6 +34,9 @@ void begonia_mali_unmap_range(uint64_t gpu_va, uint64_t size);
  void begonia_mali_mmu_flush(void);
  uint64_t begonia_mali_submit(uint64_t jc_va, bool fragment);
  bool begonia_mali_wait(uint64_t seq, uint64_t timeout_ns);
 +uint64_t begonia_mali_submitted_seq(void);   /* 950: last job queued */
++uint64_t begonia_mali_submit_prio(uint64_t jc_va, bool fragment, bool compositor);   /* 959 */
 +uint64_t begonia_mali_done_seq(void);        /* 950: last job finished */
  void begonia_mali_note_cache_ns(uint64_t ns);     /* 25 Nov: SweetMali cache sync time, for the GPU stats */
  void begonia_mali_note_client(int delta);
@@ -263,9 +264,12 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
  		}
  	}
  	uint32_t affinity = (g_exp_mask & EXP_ONE_CORE) ? (g_shader_mask & (~g_shader_mask + 1u)) : g_shader_mask;
-@@ -1083,15 +1114,108 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
+@@ -1081,17 +1112,150 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
+ 		}
+ 	}
  	wr32(mali, JOB_INT_CLEAR, irqm);
- 	g_done_seq = seq;
+-	g_done_seq = seq;
++	(void)seq;      /* 959: completion is recorded by the caller (mali_mark_done_locked) */
  	lck_mtx_unlock(&mali_mtx);
 +	return true;
 +}
@@ -274,47 +278,78 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 + * 27 Nov 2026 (Loxy 950): asynchronous submission. A submit used to start its job and poll for the end in the caller:
 + * Chlorophyll's commit (~20 render passes a frame = ~40 jobs) waited for every job, so the compositor could never run
 + * ahead of the GPU and each frame cost its CPU time PLUS its GPU time. Now a submit queues the job and returns its
-+ * sequence number; the "begonia mali jobs" thread runs the queue in order with the same start/poll code, and
-+ * begonia_mali_wait() blocks until a number is done (WAIT_SEQ, WAIT_BO, Mesa's fences, GEM_CLOSE, SweetFB's swap gate).
++ * sequence number; the "begonia mali jobs" thread runs the queue with the same start/poll code, and begonia_mali_wait()
++ * blocks until a number is done (WAIT_SEQ, WAIT_BO, Mesa's fences, GEM_CLOSE, SweetFB's swap gate).
 + * begoniamaliasync=0 keeps the synchronous path.
++ *
++ * 1 Dec 2026 (Loxy 959): two queues. The compositor's jobs (backboardd's client) run before everyone else's: with every
++ * process on the GPU (chlorophyll=1) the icon renderer's and widgets' jobs queued ahead of the frame and 30-40 % of the
++ * compositor's swaps were replaced before they were shown. Each process stays in one queue, so its own jobs keep their
++ * order; after 4 compositor jobs in a row one waiting job of the other queue runs (no starvation). Jobs can now finish
++ * out of sequence order: a done ring per sequence number plus a low-water mark (every number up to it is done).
 + */
 +#define MALI_QLEN       256u
++#define MALI_DONE_RING  4096u
 +struct mali_qjob {
 +	uint64_t jc_va;
 +	uint64_t seq;
 +	bool fragment;
 +};
-+static struct mali_qjob g_q[MALI_QLEN];
-+static uint32_t g_q_head, g_q_tail;     /* head: next job to run, tail: next free entry */
++static struct mali_qjob g_q[2][MALI_QLEN];      /* [0] compositor, [1] every other client */
++static uint32_t g_qh[2], g_qt[2];               /* head: next job to run, tail: next free entry */
++static uint32_t g_hi_run;                       /* compositor jobs run in a row */
++static uint64_t g_done_ring[MALI_DONE_RING];
 +static uint32_t g_async = 1u;
 +static LCK_MTX_DECLARE(mali_q_mtx, &mali_grp);
++
++static bool
++mali_seq_done_locked(uint64_t seq)
++{
++	return seq <= g_done_seq || g_done_ring[seq % MALI_DONE_RING] == seq;
++}
++
++static void
++mali_mark_done_locked(uint64_t seq)
++{
++	g_done_ring[seq % MALI_DONE_RING] = seq;
++	while (g_done_ring[(g_done_seq + 1u) % MALI_DONE_RING] == g_done_seq + 1u) {
++		g_done_seq++;       /* the low-water mark: every sequence number up to it is done */
++	}
++}
 +
 +static void
 +mali_q_worker(__unused void *arg, __unused wait_result_t wr)
 +{
 +	for (;;) {
 +		lck_mtx_lock(&mali_q_mtx);
-+		while (g_q_head == g_q_tail) {
-+			(void)lck_mtx_sleep(&mali_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&g_q_tail, THREAD_UNINT);
++		while (g_qh[0] == g_qt[0] && g_qh[1] == g_qt[1]) {
++			(void)lck_mtx_sleep(&mali_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&g_qt, THREAD_UNINT);
 +		}
-+		struct mali_qjob j = g_q[g_q_head];
++		uint32_t qi;
++		if (g_qh[0] != g_qt[0] && (g_hi_run < 4u || g_qh[1] == g_qt[1])) {
++			qi = 0;
++			g_hi_run++;
++		} else {
++			qi = 1;
++			g_hi_run = 0;
++		}
++		struct mali_qjob j = g_q[qi][g_qh[qi]];
 +		lck_mtx_unlock(&mali_q_mtx);
 +		(void)mali_run_job(j.jc_va, j.fragment, j.seq);    /* a failed or lost job is done as well */
 +		lck_mtx_lock(&mali_q_mtx);
-+		if (j.seq > g_done_seq) {
-+			g_done_seq = j.seq;
-+		}
-+		g_q_head = (g_q_head + 1u) % MALI_QLEN;
++		mali_mark_done_locked(j.seq);
++		g_qh[qi] = (g_qh[qi] + 1u) % MALI_QLEN;
 +		lck_mtx_unlock(&mali_q_mtx);
-+		thread_wakeup((event_t)&g_q_head);
++		thread_wakeup((event_t)&g_qh);
 +		thread_wakeup((event_t)&g_done_seq);
 +	}
 +}
 +
 +uint64_t
-+begonia_mali_submit(uint64_t jc_va, bool fragment)
++begonia_mali_submit_prio(uint64_t jc_va, bool fragment, bool compositor)
 +{
 +	uint64_t seq;
++	uint32_t qi = compositor ? 0u : 1u;
 +
 +	if (!g_ready || jc_va == 0u || g_lost) {
 +		return 0u;
@@ -324,32 +359,41 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +		seq = ++g_seq;
 +		lck_mtx_unlock(&mali_q_mtx);
 +		bool ok = mali_run_job(jc_va, fragment, seq);
++		lck_mtx_lock(&mali_q_mtx);
++		mali_mark_done_locked(seq);
++		lck_mtx_unlock(&mali_q_mtx);
 +		thread_wakeup((event_t)&g_done_seq);
 +		return ok ? seq : 0u;
 +	}
-+	while ((g_q_tail + 1u) % MALI_QLEN == g_q_head) {
-+		(void)lck_mtx_sleep(&mali_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&g_q_head, THREAD_UNINT);
++	while ((g_qt[qi] + 1u) % MALI_QLEN == g_qh[qi]) {
++		(void)lck_mtx_sleep(&mali_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&g_qh, THREAD_UNINT);
 +	}
 +	seq = ++g_seq;
-+	g_q[g_q_tail].jc_va = jc_va;
-+	g_q[g_q_tail].seq = seq;
-+	g_q[g_q_tail].fragment = fragment;
-+	g_q_tail = (g_q_tail + 1u) % MALI_QLEN;
++	g_q[qi][g_qt[qi]].jc_va = jc_va;
++	g_q[qi][g_qt[qi]].seq = seq;
++	g_q[qi][g_qt[qi]].fragment = fragment;
++	g_qt[qi] = (g_qt[qi] + 1u) % MALI_QLEN;
 +	lck_mtx_unlock(&mali_q_mtx);
-+	thread_wakeup((event_t)&g_q_tail);
++	thread_wakeup((event_t)&g_qt);
  	return seq;
  }
  
++uint64_t
++begonia_mali_submit(uint64_t jc_va, bool fragment)
++{
++	return begonia_mali_submit_prio(jc_va, fragment, false);
++}
++
  bool
 -begonia_mali_wait(uint64_t seq, __unused uint64_t timeout_ns)
 +begonia_mali_wait(uint64_t seq, uint64_t timeout_ns)
  {
 -	return seq <= g_done_seq;
-+	if (seq <= g_done_seq) {
-+		return true;
-+	}
-+	if (timeout_ns == 0u) {
-+		return false;
++	lck_mtx_lock(&mali_q_mtx);
++	bool ok = seq == 0u || mali_seq_done_locked(seq);
++	lck_mtx_unlock(&mali_q_mtx);
++	if (ok || timeout_ns == 0u) {
++		return ok;
 +	}
 +	if (timeout_ns > 10ull * NSEC_PER_SEC) {
 +		timeout_ns = 10ull * NSEC_PER_SEC;
@@ -357,13 +401,13 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +	uint64_t deadline = 0;
 +	clock_interval_to_deadline((uint32_t)(timeout_ns / 1000u) + 1u, NSEC_PER_USEC, &deadline);
 +	lck_mtx_lock(&mali_q_mtx);
-+	while (seq > g_done_seq) {
++	while (!mali_seq_done_locked(seq)) {
 +		if (lck_mtx_sleep_deadline(&mali_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&g_done_seq, THREAD_UNINT, deadline) ==
 +		    THREAD_TIMED_OUT) {
 +			break;
 +		}
 +	}
-+	bool ok = seq <= g_done_seq;
++	ok = mali_seq_done_locked(seq);
 +	lck_mtx_unlock(&mali_q_mtx);
 +	return ok;
  }
@@ -2201,7 +2245,35 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -196,6 +196,7 @@ void SweetMaliUserClient::freeSlot(struct mali_gem_slot *b)
+@@ -20,6 +20,7 @@
+ #include "SweetSurface.h"
+ #include "../../../bsd/dev/sweet_board.h"
+ #include "../../../bsd/dev/begonia_drivers.h"
++extern "C" void proc_selfname(char *buf, int size);   /* bsd/kern/kern_proc.c (959: the compositor's queue) */
+ 
+ #define MALI_BUFFERS        2048u
+ #define MALI_BUFFER_MAX     (256ull << 20)
+@@ -95,6 +96,7 @@ class SweetMaliUserClient : public IOUserClient {
+ 	struct mali_gem_slot *fBos;
+ 	uint32_t fNextBo;
+ 	bool fClosed;
++	bool fCompositor;       /* 959: backboardd's client: its jobs run first */
+ 
+ 	struct mali_gem_slot *boSlot(uint32_t handle);
+ 	void freeSlot(struct mali_gem_slot *b);
+@@ -151,6 +153,11 @@ bool SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	{
++		char pname[32] = "";
++		proc_selfname(pname, sizeof(pname));
++		fCompositor = strcmp(pname, "backboardd") == 0;
++	}
+ 	fBos = (struct mali_gem_slot *)IOMallocZeroData(sizeof(struct mali_gem_slot) * MALI_BUFFERS);
+ 	if (fBos == NULL) {
+ 		return false;
+@@ -196,6 +203,7 @@ void SweetMaliUserClient::freeSlot(struct mali_gem_slot *b)
  
  IOReturn SweetMaliUserClient::clientClose(void)
  {
@@ -2209,7 +2281,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	IOLockLock(gMaliClientLock);
  	if (!fClosed) {
  		fClosed = true;
-@@ -443,6 +444,12 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
+@@ -443,6 +451,12 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
  			if (cached && !b->readonly) {
  				mali_cache_range(b->kva, b->size, true);
  			}
@@ -2222,7 +2294,16 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  			/* display-sized surfaces only: the compositor's framebuffers (828x1792 here) */
  			if (fragment && b->surface != NULL && !b->readonly && b->surface->width >= 600u &&
  			    b->surface->height >= 1200u) {
-@@ -479,9 +486,21 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
+@@ -467,7 +481,7 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
+ 	syncSubmitSurfaces(r, cnt, false, 0u, fragment);
+ 	__asm__ volatile ("dsb sy" ::: "memory");     /* write-combined descriptor/vertex writes drained before the job */
+ 	uint64_t t1 = mach_absolute_time();
+-	uint64_t seq = begonia_mali_submit(r->jc, fragment);
++	uint64_t seq = begonia_mali_submit_prio(r->jc, fragment, fCompositor);
+ 	if (seq == 0u) {
+ 		return kIOReturnError;
+ 	}
+@@ -479,9 +493,21 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
  	return kIOReturnSuccess;
  }
  
@@ -2244,7 +2325,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	union {
  		struct sweet_mali_gem_close close;
  		struct sweet_mali_submit submit;
-@@ -531,6 +550,18 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+@@ -531,6 +557,18 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  		return ret;
  	}
  
