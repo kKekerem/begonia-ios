@@ -1,5 +1,5 @@
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..94936bd 100644
+index 67912be..e2ce004 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -126,7 +126,39 @@ index 67912be..94936bd 100644
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -7235,7 +7290,9 @@ fail:
+@@ -1847,6 +1902,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+    struct pipe_box box;
+    u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
+    struct pipe_context *pipe = src->device->pipe;
++   /*
++    * Loxy (1 Dec 2026, 957): Panfrost's resource_copy_region is util_resource_copy_region - a CPU copy through mappings,
++    * not a GPU copy as on freedreno. CoreAnimation's backdrop capture (the framebuffer IOSurface copied into a texture)
++    * then read stale, zero cache lines and raced the batch still drawing the frame: the captures came back empty and
++    * every material (Control Center, alerts, dock) was black. Same-format colour copies go through pipe->blit instead:
++    * a draw, on the GPU, in order with the frame's own draws. Other formats keep the old path.
++    */
++   if (src->res->format == dst->res->format && !util_format_is_depth_or_stencil(src->res->format) &&
++       !util_format_is_compressed(src->res->format)) {
++      struct pipe_blit_info info;
++      memset(&info, 0, sizeof(info));
++      info.src.resource = src->res;
++      info.src.level = slevel;
++      info.src.format = src->res->format;
++      info.src.box = box;
++      info.dst.resource = dst->res;
++      info.dst.level = dlevel;
++      info.dst.format = dst->res->format;
++      u_box_3d((int)dorg[0], (int)dorg[1], (int)(dorg[2] + dslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1),
++               &info.dst.box);
++      info.mask = PIPE_MASK_RGBA;
++      info.filter = PIPE_TEX_FILTER_NEAREST;
++      pipe->blit(pipe, &info);
++      return 0;
++   }
+    pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
+    return 0;
+ }
+@@ -7235,7 +7315,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -136,7 +168,7 @@ index 67912be..94936bd 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7577,8 +7634,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,8 +7659,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -147,7 +179,7 @@ index 67912be..94936bd 100644
  
     fb_bind(device, &fb, draw->color, draw->color_count, draw->depth);
  
-@@ -7587,7 +7646,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7587,7 +7671,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * colour cache had not written back yet (the pass's clear colour): Control Center's blur passes came out with one
      * triangle of each quad white (CoreAnimation's Tc3sA2Xhf_Idst after the downsample draw), and which half depended on
      * timing. FRAMEBUFFER: wait for idle, flush CCU colour/depth, flush and invalidate the texture cache. */
