@@ -2536,7 +2536,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  /* Drop a user; the last one removes the surface from the table. */
  static void
  sweet_surface_put(SweetSurface *s)
-@@ -638,6 +650,44 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+@@ -638,6 +650,56 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
  	return s;
  }
  
@@ -2559,6 +2559,18 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
 +	s->elementWidth = s->elementHeight = 1;
 +	s->pixelFormat = pixelFormat;
 +	s->allocSize = (uint32_t)round_page((uint64_t)bytesPerRow * height);
++	if (sweet_surface_try_pool(s)) {
++		/*
++		 * begonia 961: a canvas-sized kernel buffer (the framebuffer's default surface, one of backboardd's two
++		 * framebuffers) goes to the low pool like the client's own: otherwise every other frame could not be scanned
++		 * in place and took the copy path (copies = half the swaps in the 960 test).
++		 */
++		if (!sweet_surface_publish(s)) {
++			s->release();
++			return NULL;
++		}
++		return s;
++	}
 +	OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);  /* free() takes it back for buffer memory */
 +	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 +	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
@@ -2581,7 +2593,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  mach_port_name_t
  sweet_surface_port_in_task(SweetSurface *s, task_t task)
  {
-@@ -1147,6 +1197,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -1147,6 +1209,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			ret = kIOReturnNoMemory;
  		} else {
  			bzero(mem->getBytesNoCopy(), s->allocSize);
@@ -2593,7 +2605,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  			s->memory = mem;
  			s->mapCache = kIOMapDefaultCache;
  			if (!sweet_surface_publish(s)) {
-@@ -1495,11 +1550,23 @@ IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments
+@@ -1495,11 +1562,23 @@ IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments
  	return ret;
  }
  
@@ -2617,7 +2629,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
  
  	switch (selector) {
-@@ -1648,6 +1715,70 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+@@ -1648,6 +1727,70 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
  	return kIOReturnSuccess;
  }
  
@@ -2688,7 +2700,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  /* Retained surface this client created or looked up, or NULL. */
  static SweetSurface *
  sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
-@@ -1674,6 +1805,7 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+@@ -1674,6 +1817,7 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
  	if (s == NULL) {
  		return kIOReturnNotFound;
  	}
@@ -2696,7 +2708,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
  	s->release();
  	return ret;
-@@ -1689,6 +1821,7 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+@@ -1689,6 +1833,7 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
  	}
  	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
  		__atomic_add_fetch(&s->cpuWrites, 1, __ATOMIC_RELEASE);        /* the CPU may have written pixels: sweetfb_zcclean=3 cleans */
