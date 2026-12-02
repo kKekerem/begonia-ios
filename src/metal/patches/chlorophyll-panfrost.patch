@@ -1,5 +1,5 @@
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..62892cc 100644
+index 67912be..52af95c 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -170,7 +170,28 @@ index 67912be..62892cc 100644
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -7235,7 +7320,9 @@ fail:
+@@ -4225,13 +4310,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+       }
+    }
+ 
+-   /* softpipe: one unit for a texture and its sampler (see lower_tex_unit_cb): the sampler a texture is sampled with goes at the texture's index */
+-   if (device->software) {
++   /* softpipe: one unit for a texture and its sampler (see lower_tex_unit_cb): the sampler a texture is sampled with goes at the texture's index.
++    * Loxy (3 Dec 2026, 963): on a GPU too, into a slot nothing else filled -- CoreAnimation's blur samples texture 3 with sampler 0, and
++    * what went at index 3 was default_sampler (unnormalised coordinates, nearest): a fetch through that slot reads texel (0, 0), the
++    * transparent corner of the framebuffer, and every pass of the chain came out zero. */
++   {
+       void *orig[RWA_MAX_TEXTURES];
+       memcpy(orig, samplers, sizeof(orig));
+       for (unsigned t = 0; t < num_views && t < 16; t++) {
+          if (!views[t] || !info->tex_sampler_init[t])
+             continue;
++         if (!device->software && orig[t])
++            continue;   /* a GPU keeps a slot's own sampler (separate indices); only an empty one is filled */
+          int sidx = info->tex_sampler[t];
+          if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
+             samplers[t] = orig[sidx];
+@@ -7235,7 +7325,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -180,7 +201,7 @@ index 67912be..62892cc 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7577,8 +7664,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,8 +7669,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -191,7 +212,7 @@ index 67912be..62892cc 100644
  
     fb_bind(device, &fb, draw->color, draw->color_count, draw->depth);
  
-@@ -7587,7 +7676,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7587,7 +7681,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * colour cache had not written back yet (the pass's clear colour): Control Center's blur passes came out with one
      * triangle of each quad white (CoreAnimation's Tc3sA2Xhf_Idst after the downsample draw), and which half depended on
      * timing. FRAMEBUFFER: wait for idle, flush CCU colour/depth, flush and invalidate the texture cache. */
@@ -218,6 +239,29 @@ index ee2b232..12be514 100644
  int rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                       struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3]);
  /* Chlorophyll: generateMipmapsForTexture on the GPU, levels 1..last from level 0 (0 or -1). */
+diff --git a/air/air_to_nir.c b/air/air_to_nir.c
+index d452c3a..3472760 100644
+--- a/air/air_to_nir.c
++++ b/air/air_to_nir.c
+@@ -1797,6 +1797,18 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       md_key_int(node, "air.address_space", &as);
+       md_key_int(node, "air.location_index", &index);
+       md_key_int(node, "air.buffer_size", &size);
++      /* Loxy (3 Dec 2026, 963): a constant MATRIX reference without air.buffer_size (CoreAnimation's mvp_matrix in
++       * downsample_blur_vert_lph -- every pass of the blur chain -- and std_vert1_lph -- the home indicator, luma_boost) is
++       * sized by its type, which is what VfxU10Xh's sized mvp_matrix carries and that shader draws. Every draw through
++       * those two vertex stages left nothing in its target (962d); the sized form takes the path the drawing ones take. */
++      if (!size && as == 2) {
++         const char *tyn = md_key_str(node, "air.arg_type_name");
++         uint64_t tsz = 0;
++         size_t tl = tyn ? strlen(tyn) : 0;
++         if (tl > 3 && strchr(tyn, 'x') && tyn[tl - 1] >= '1' && tyn[tl - 1] <= '4' && tyn[tl - 2] == 'x' &&
++             md_key_int(node, "air.arg_type_size", &tsz) && tsz && tsz <= 256)
++            size = tsz;
++      }
+       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
+       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+ 
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
 index 943d9ac..d5a0f24 100644
 --- a/inject/bgmtl_inject.m
