@@ -1,5 +1,5 @@
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..e2ce004 100644
+index 67912be..62892cc 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -90,7 +90,19 @@ index 67912be..e2ce004 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -1835,6 +1861,35 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
+@@ -921,6 +947,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+    { 553, "MTLPixelFormatBGRA10_XR_sRGB (as RGBA16Float)", PIPE_FORMAT_R16G16B16A16_FLOAT },
+    { 554, "MTLPixelFormatBGR10_XR (as BGRA8)",         PIPE_FORMAT_B8G8R8A8_UNORM },
+    { 555, "MTLPixelFormatBGR10_XR_sRGB (as BGRA8 sRGB)", PIPE_FORMAT_B8G8R8A8_SRGB },
++   /* Loxy (2 Dec 2026, 962): a private format of the iOS 18 render server, not in the iOS 16.5 SDK. backboardd asked for it
++    * 1038 times in one short trace and every refusal dropped what it was for: no material or blur anywhere (Control Center
++    * platters, dock, app switcher). Stood in for by BGRA8, the framebuffers' own size, so copies to and from them line up;
++    * Chlorophyll logs the descriptor's own description of it once ("format 542 is ..." in bgmtl.log). */
++   { 542, "MTLPixelFormat 542 (iOS 18 private, as BGRA8)", PIPE_FORMAT_B8G8R8A8_UNORM },
+    { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
+    { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
+    { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
+@@ -1835,6 +1866,35 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
   * the GPU wrote (no cache maintenance, no wait). QuartzCore copies its framebuffer into a texture for every backdrop blur; done
   * on the CPU that read stale cache lines (white materials) or needed a full clean of a 10 MB surface. Refuses (-1, the caller
   * copies on the CPU instead) when the formats are not copy-compatible. */
@@ -126,7 +138,7 @@ index 67912be..e2ce004 100644
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -1847,6 +1902,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+@@ -1847,6 +1907,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
     struct pipe_box box;
     u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
     struct pipe_context *pipe = src->device->pipe;
@@ -158,7 +170,7 @@ index 67912be..e2ce004 100644
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -7235,7 +7315,9 @@ fail:
+@@ -7235,7 +7320,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -168,7 +180,7 @@ index 67912be..e2ce004 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7577,8 +7659,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,8 +7664,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -179,7 +191,7 @@ index 67912be..e2ce004 100644
  
     fb_bind(device, &fb, draw->color, draw->color_count, draw->depth);
  
-@@ -7587,7 +7671,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7587,7 +7676,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * colour cache had not written back yet (the pass's clear colour): Control Center's blur passes came out with one
      * triangle of each quad white (CoreAnimation's Tc3sA2Xhf_Idst after the downsample draw), and which half depended on
      * timing. FRAMEBUFFER: wait for idle, flush CCU colour/depth, flush and invalidate the texture cache. */
@@ -302,7 +314,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..67ed272 100644
+index b3a614e..c4c736f 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -948,7 +960,7 @@ index b3a614e..67ed272 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,11 +1989,51 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +1989,68 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -1000,7 +1012,24 @@ index b3a614e..67ed272 100644
     } else {
        bg_lock();
        _tex = rwa_texture_create([device rwa], &_shape, why, sizeof(why));
-@@ -1650,8 +2064,148 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+       bg_unlock();
+    }
++   {   // Loxy (2 Dec 2026, 962): each private format once in bgmtl.log, in Metal's own words (the descriptor's description
++       // names the format), refused or stood in for: format 542 was refused 1038 times in one trace and nothing said what it was
++      static uint64_t seen[16];   // bit per format 500..1523
++      NSUInteger pf = [d pixelFormat];
++      if (pf >= 500 && pf < 1524 && !(__atomic_fetch_or(&seen[(pf - 500) / 64], 1ull << ((pf - 500) % 64), __ATOMIC_RELAXED) & (1ull << ((pf - 500) % 64)))) {
++         char line[900];
++         NSString *desc = [[d description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
++         snprintf(line, sizeof(line), "format %lu is %s (%s): %.700s", (unsigned long)pf, _tex ? "served" : "REFUSED",
++                  _tex ? (surface ? "IOSurface" : "own memory") : why, desc ? [desc UTF8String] : "?");
++         bgmtl_note_line(line);
++      }
++   }
+    if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
+    _owner = device;
+    return self;
+@@ -1650,8 +2076,148 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -1149,7 +1178,7 @@ index b3a614e..67ed272 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2229,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1675,16 +2241,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  - (struct rwa_texture *)rwaTexture
  {
@@ -1196,7 +1225,7 @@ index b3a614e..67ed272 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1897,16 +2477,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,16 +2489,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1234,7 +1263,7 @@ index b3a614e..67ed272 100644
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-@@ -1951,8 +2552,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +2564,78 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
