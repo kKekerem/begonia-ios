@@ -2506,7 +2506,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* clip the logical rect to the surface and the logical display */
  	if (w > (int32_t)s->width - sx) {
  		w = (int32_t)s->width - sx;
-@@ -3333,6 +3725,120 @@ AppleCLCD::quietConsole(void)
+@@ -3333,6 +3725,119 @@ AppleCLCD::quietConsole(void)
  	}
  }
  
@@ -2593,15 +2593,14 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +AppleCLCD::bdReleaseOld(void)
 +{
 +	/*
-+	 * 963: the OVL takes an address written at a tick (2 ms before the frame start) at the frame start AFTER the next one:
-+	 * the surface it replaces is scanned for one more frame. Released at the first frame start, 962 let the compositor
-+	 * draw into a surface the panel was still reading (torn frames while scrolling, everywhere). Now one period later,
-+	 * and only by the frame clock when there is one: a present that came late (past a frame start) is taken a frame
-+	 * later still, which a count of ticks does not see.
++	 * 964: back to 962's release at the first frame start + 300 us. The OVL commits its shadow registers at the frame
++	 * start (its REG_CMT interrupt), so the replaced surface is not read after it; the stripes 963 tried to cure by
++	 * holding surfaces a frame longer were stale Panfrost CRC tiles (fixed in Chlorophyll), and the extra frame of
++	 * holding cost the compositor its buffer to draw ahead into (35 fps).
 +	 */
-+	uint64_t now = mach_absolute_time(), m, per = begonia_disp_period();
++	uint64_t now = mach_absolute_time(), m;
 +	nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &m);
-+	while (fBdOldN != 0 && ((fBdOldSof[0] != 0 && per != 0) ? (now > fBdOldSof[0] + per + m) : (fVsyncCount >= fBdOldAt[0] + 2u))) {
++	while (fBdOldN != 0 && (fVsyncCount >= fBdOldAt[0] + 2u || (fBdOldSof[0] != 0 && now > fBdOldSof[0] + m))) {
 +		sweet_hold(fBdOld[0], false);
 +		fBdOld[0]->release();
 +		for (uint32_t i = 1; i < fBdOldN; i++) {
@@ -2627,7 +2626,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::present(const uint8_t *rec)
  {
-@@ -3345,6 +3851,13 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -3345,6 +3850,13 @@ AppleCLCD::present(const uint8_t *rec)
  		fEmptyBlackArmed = false;
  		return;         /* scanned in place */
  	}
@@ -2641,7 +2640,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/*
  	 * 0233: 0227 blanks on a layerless swap, meant for the first swap after a wake. With the Metal compositor such swaps
  	 * also come mid-session; blanking then left the screen black until something redrew it (the power button). Only
-@@ -3436,6 +3949,22 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -3436,6 +3948,22 @@ AppleCLCD::present(const uint8_t *rec)
  				}
  			}
  		}
@@ -2664,7 +2663,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  		if (w <= 0 || h <= 0) {
  			w = (int32_t)s->width;
-@@ -3590,18 +4119,30 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+@@ -3590,18 +4118,30 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  
  static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
  
@@ -2696,7 +2695,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		outCount = 1;
  		break;
  	case kSweetFBSwapBegin:
-@@ -3675,6 +4216,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -3675,6 +4215,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -2704,7 +2703,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  			IOLockLock(fFB->fLock);
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
-@@ -3683,8 +4225,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -3683,8 +4224,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  				fFB->fBlackDone = false;
  				fFB->fBlOffFailed = false;      /* 0242: every request tries the backlight again */
  				fFB->fDirty = true;     /* on: redraw the latest frame */
