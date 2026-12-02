@@ -314,7 +314,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..b4c95a6 100644
+index b3a614e..e5b3048 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -1011,7 +1011,7 @@ index b3a614e..b4c95a6 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2040,68 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2040,71 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -1023,7 +1023,10 @@ index b3a614e..b4c95a6 100644
 +       * texture of our own, refilled from the planes whenever the surface's seed moves, with Metal's YCbCr channel
 +       * order: G = Y, B = Cb, R = Cr (as in MTLPixelFormatGBGR422).
 +       */
-+      if (ypf == 500 || ypf == 502 || ypf == 503) {
++      /* Loxy (2 Dec 2026, 962): 542 = MTLPixelFormatRGB8_444_2P (the descriptor's own name for it): colour in plane 0 (four
++       * bytes a pixel) and alpha in plane 1. The widgets' 448x448 snapshots come in it, and a two-plane surface is not
++       * importable as one GPU texture here: they were black. The same RGBA shadow as the YCbCr formats, filled from both. */
++      if (ypf == 500 || ypf == 502 || ypf == 503 || ypf == 542) {
 +         _shape.pixel_format = 70;   // MTLPixelFormatRGBA8Unorm
 +         bg_lock();
 +         _tex = rwa_texture_create([device rwa], &_shape, why, sizeof(why));
@@ -1080,7 +1083,7 @@ index b3a614e..b4c95a6 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,8 +2127,148 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,8 +2130,172 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -1096,6 +1099,30 @@ index b3a614e..b4c95a6 100644
 +   size_t cw = IOSurfaceGetWidthOfPlane(s, 1), ch = IOSurfaceGetHeightOfPlane(s, 1);
 +   unsigned w = _shape.width < yw ? _shape.width : (unsigned)yw, h = _shape.height < yh ? _shape.height : (unsigned)yh;
 +   unsigned sx = (cw && cw * 2 <= yw + 1) ? 2 : 1, sy = (ch && ch * 2 <= yh + 1) ? 2 : 1;
++   if (_ycc == 542) {   // 962: RGB8_444_2P - B, G, R, x in plane 0 (Apple's 32-bit order), alpha in plane 1
++      size_t ab = IOSurfaceGetBytesPerElementOfPlane(s, 1);
++      if (!ab) ab = 1;
++      uint32_t *px = (Y && C && w && h) ? malloc((size_t)w * h * 4) : NULL;
++      if (px) {
++         for (unsigned y = 0; y < h; y++) {
++            const uint8_t *cr0 = Y + (size_t)y * ys;
++            const uint8_t *ar = C + (size_t)(y < ch ? y : (ch ? ch - 1 : 0)) * cs;
++            uint32_t *o = px + (size_t)y * w;
++            for (unsigned x = 0; x < w; x++) {
++               const uint8_t *c = cr0 + (size_t)x * 4;
++               uint32_t a = (x < cw) ? ar[(size_t)x * ab] : 0xffu;
++               o[x] = (uint32_t)c[2] | ((uint32_t)c[1] << 8) | ((uint32_t)c[0] << 16) | (a << 24);   // RGBA8 bytes: R, G, B, A
++            }
++         }
++         char why[256] = { 0 };
++         const unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
++         if (rwa_texture_write(_tex, 0, 0, org, sz, px, (size_t)w * 4, why, sizeof(why)) != 0)
++            BG_LOG("IOSurface %d RGB8_444_2P refresh: %s\n", (int)IOSurfaceGetID(s), why);
++         free(px);
++      }
++      IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, &seed);
++      return;
++   }
 +   uint32_t *rgba = (Y && C && w && h && cw && ch) ? malloc((size_t)w * h * 4) : NULL;
 +   if (rgba) {
 +      for (unsigned y = 0; y < h; y++) {
@@ -1229,7 +1256,7 @@ index b3a614e..b4c95a6 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2292,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1675,16 +2319,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  - (struct rwa_texture *)rwaTexture
  {
@@ -1276,7 +1303,7 @@ index b3a614e..b4c95a6 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1897,16 +2540,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,16 +2567,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1314,7 +1341,7 @@ index b3a614e..b4c95a6 100644
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-@@ -1951,8 +2615,91 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +2642,91 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
