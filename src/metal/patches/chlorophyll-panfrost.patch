@@ -1,5 +1,5 @@
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..6e5606f 100644
+index 67912be..d461943 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -14,7 +14,16 @@ index 67912be..6e5606f 100644
  /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
   * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
   * linear (MINISURF has no tiling and no compression at all). */
-@@ -496,6 +501,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -230,6 +235,8 @@ struct rwa_texture {
+    struct rwa_device *device;
+    struct pipe_resource *res;
+    struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
++   unsigned char swz[4];            /* Loxy 964: MTLTextureDescriptor.swizzle as PIPE_SWIZZLE_*, when has_swz */
++   bool has_swz;
+    struct rwa_texture_shape shape;
+    const char *format_name;         /* the MTLPixelFormat, spelled out */
+    unsigned layers;                 /* array slices, or the six faces of a cube */
+@@ -496,6 +503,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
      */
     NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
              type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
@@ -30,7 +39,7 @@ index 67912be..6e5606f 100644
  }
  
  struct rwa_device *
-@@ -523,30 +537,56 @@ rwa_device_open(char *why, size_t why_size)
+@@ -523,30 +539,56 @@ rwa_device_open(char *why, size_t why_size)
     bool software = debug_get_bool_option("RWA_SOFTWARE", false);
     device->software = software;
  
@@ -104,7 +113,7 @@ index 67912be..6e5606f 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -921,6 +961,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+@@ -921,6 +963,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     { 553, "MTLPixelFormatBGRA10_XR_sRGB (as RGBA16Float)", PIPE_FORMAT_R16G16B16A16_FLOAT },
     { 554, "MTLPixelFormatBGR10_XR (as BGRA8)",         PIPE_FORMAT_B8G8R8A8_UNORM },
     { 555, "MTLPixelFormatBGR10_XR_sRGB (as BGRA8 sRGB)", PIPE_FORMAT_B8G8R8A8_SRGB },
@@ -116,7 +125,26 @@ index 67912be..6e5606f 100644
     { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
     { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
     { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
-@@ -1835,6 +1880,35 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
+@@ -1791,6 +1838,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+    return texture;
+ }
+ 
++/* Loxy (3 Dec 2026, 964): MTLTextureDescriptor.swizzle, as PIPE_SWIZZLE_X..W / 0 / 1 per channel, for the sampler view */
++void
++rwa_texture_set_swizzle(struct rwa_texture *texture, const unsigned char swz[4])
++{
++   if (!texture)
++      return;
++   memcpy(texture->swz, swz, 4);
++   texture->has_swz = !(swz[0] == 0 && swz[1] == 1 && swz[2] == 2 && swz[3] == 3);
++   if (texture->view)
++      pipe_sampler_view_reference(&texture->view, NULL);
++}
++
+ struct rwa_texture *
+ rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                    char *why, size_t why_size)
+@@ -1835,6 +1894,35 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
   * the GPU wrote (no cache maintenance, no wait). QuartzCore copies its framebuffer into a texture for every backdrop blur; done
   * on the CPU that read stale cache lines (white materials) or needed a full clean of a 10 MB surface. Refuses (-1, the caller
   * copies on the CPU instead) when the formats are not copy-compatible. */
@@ -152,7 +180,7 @@ index 67912be..6e5606f 100644
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -1847,6 +1921,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+@@ -1847,6 +1935,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
     struct pipe_box box;
     u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
     struct pipe_context *pipe = src->device->pipe;
@@ -184,7 +212,18 @@ index 67912be..6e5606f 100644
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -4225,13 +4324,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4133,6 +4246,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+          if (!t->view) {
+             struct pipe_sampler_view tmpl = { 0 };
+             u_sampler_view_default_template(&tmpl, t->res, t->res->format);
++            if (t->has_swz) {   /* Loxy 964: Metal's texture swizzle (it was ignored: channels swapped) */
++               tmpl.swizzle_r = t->swz[0]; tmpl.swizzle_g = t->swz[1];
++               tmpl.swizzle_b = t->swz[2]; tmpl.swizzle_a = t->swz[3];
++            }
+             t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+             if (!t->view) {
+                say(why, why_size, "%s would not make a sampler view of the %s bound at "
+@@ -4225,13 +4342,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
        }
     }
  
@@ -205,7 +244,7 @@ index 67912be..6e5606f 100644
           int sidx = info->tex_sampler[t];
           if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
              samplers[t] = orig[sidx];
-@@ -7235,7 +7339,9 @@ fail:
+@@ -7235,7 +7357,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -215,7 +254,7 @@ index 67912be..6e5606f 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7577,8 +7683,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,8 +7701,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -226,7 +265,7 @@ index 67912be..6e5606f 100644
  
     fb_bind(device, &fb, draw->color, draw->color_count, draw->depth);
  
-@@ -7587,7 +7695,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7587,7 +7713,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * colour cache had not written back yet (the pass's clear colour): Control Center's blur passes came out with one
      * triangle of each quad white (CoreAnimation's Tc3sA2Xhf_Idst after the downsample draw), and which half depended on
      * timing. FRAMEBUFFER: wait for idle, flush CCU colour/depth, flush and invalidate the texture cache. */
@@ -242,10 +281,18 @@ index 67912be..6e5606f 100644
  
     /* The viewport, and now its z as well. Gallium's window depth is
 diff --git a/air/air_metal.h b/air/air_metal.h
-index ee2b232..12be514 100644
+index ee2b232..3f126f6 100644
 --- a/air/air_metal.h
 +++ b/air/air_metal.h
-@@ -583,6 +583,7 @@ struct rwa_fence;
+@@ -184,6 +184,7 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
+  * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
+  * of 0 means tightly packed. 0, or -1 and a sentence.
+  */
++void rwa_texture_set_swizzle(struct rwa_texture *texture, const unsigned char swz[4]);   /* Loxy 964 */
+ int rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+ 		      const unsigned origin[3], const unsigned size[3], const void *bytes,
+ 		      size_t stride, char *why, size_t why_size);
+@@ -583,6 +584,7 @@ struct rwa_fence;
  struct rwa_fence *rwa_flush(struct rwa_device *device);
  int rwa_fence_wait(struct rwa_device *device, struct rwa_fence *fence, char *why, size_t why_size);
  void rwa_fence_release(struct rwa_device *device, struct rwa_fence *fence);
@@ -372,7 +419,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..a0bd5dd 100644
+index b3a614e..842345d 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -1100,7 +1147,7 @@ index b3a614e..a0bd5dd 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2064,71 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2064,91 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -1169,10 +1216,30 @@ index b3a614e..a0bd5dd 100644
 +         bgmtl_note_line(line);
 +      }
 +   }
++   if (_tex && [d respondsToSelector:@selector(swizzle)]) {
++      /* Loxy (3 Dec 2026, 964): MTLTextureDescriptor.swizzle was ignored, so a texture CoreAnimation or an image renderer
++       * reads through a swizzle came out with its channels as stored (app icons: blue as orange). Metal: Zero 0, One 1,
++       * Red 2, Green 3, Blue 4, Alpha 5 -> PIPE_SWIZZLE_0 4, _1 5, X 0, Y 1, Z 2, W 3. */
++      MTLTextureSwizzleChannels sw = [d swizzle];
++      if (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen || sw.blue != MTLTextureSwizzleBlue ||
++          sw.alpha != MTLTextureSwizzleAlpha) {
++         static const unsigned char map[6] = { 4, 5, 0, 1, 2, 3 };
++         unsigned char s4[4] = { sw.red < 6 ? map[sw.red] : 0, sw.green < 6 ? map[sw.green] : 1, sw.blue < 6 ? map[sw.blue] : 2,
++                                 sw.alpha < 6 ? map[sw.alpha] : 3 };
++         bg_lock();
++         rwa_texture_set_swizzle(_tex, s4);
++         bg_unlock();
++         static unsigned tolds;
++         if (tolds++ < 12)
++            BG_LOG("texture %lux%lu format %lu: swizzle %u %u %u %u applied%s\n", (unsigned long)[d width],
++                   (unsigned long)[d height], (unsigned long)[d pixelFormat], sw.red, sw.green, sw.blue, sw.alpha,
++                   surface ? " (IOSurface)" : "");
++      }
++   }
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,8 +2154,220 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,8 +2174,220 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -1393,7 +1460,7 @@ index b3a614e..a0bd5dd 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2391,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1675,16 +2411,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  - (struct rwa_texture *)rwaTexture
  {
@@ -1440,7 +1507,7 @@ index b3a614e..a0bd5dd 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1771,6 +2513,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1771,6 +2533,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -1449,7 +1516,7 @@ index b3a614e..a0bd5dd 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1897,16 +2641,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,16 +2661,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1487,7 +1554,7 @@ index b3a614e..a0bd5dd 100644
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-@@ -1951,8 +2716,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +2736,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
