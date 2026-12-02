@@ -142,8 +142,8 @@ diff --git a/bsd/dev/begonia_drivers.h b/bsd/dev/begonia_drivers.h
  bool begonia_mali_mmu_lookup(uint64_t gpu_va, uint64_t *pa);
  
  void SweetMaliPublish(void);
-+void SweetBatteryPublish(void);       /* 963: the battery (IOPMPowerSource) from the MT6359 */
-+void SweetBatteryReport(void);        /* 963: USB console "bat" */
++void BegoniaBatteryPublish(void);       /* 963: the battery (IOPMPowerSource) from the MT6359 */
++void BegoniaBatteryReport(void);        /* 963: USB console "bat" */
  
  #ifdef __cplusplus
  }
@@ -1778,7 +1778,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
 +	} else if (strcmp(line, "cpufreq") == 0) {
 +		cpufreq_report();
 +	} else if (strcmp(line, "bat") == 0) {
-+		SweetBatteryReport();
++		BegoniaBatteryReport();
 +	} else if (strcmp(line, "kprof") == 0 || (strncmp(line, "kprof ", 6) == 0 && parse_ints(line + 6, iv, 1))) {
 +		kprof_report(line[5] == ' ' ? (uint32_t)iv[0] : 3u);
 +	} else if (strncmp(line, "ucstat ", 7) == 0 && parse_ints(line + 7, iv, 1)) {
@@ -2748,7 +2748,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  		    SWEET_MALI_SERVICE_NAME, begonia_mali_gpu_id(), begonia_mali_va_bits());
  	}
  	svc->release();
-+	SweetBatteryPublish();
++	BegoniaBatteryPublish();
  }
  
  bool SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
@@ -2844,7 +2844,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	IOLockLock(gMaliClientLock);
  	switch (selector) {
  	case SWEET_MALI_SEL_GET_PARAM:
-@@ -608,4 +654,221 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+@@ -608,4 +654,231 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  	}
  	return ret;
  }
@@ -2967,9 +2967,9 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	return true;
 +}
 +
-+class SweetBattery : public IOPMPowerSource
++class BegoniaBattery : public IOPMPowerSource
 +{
-+	OSDeclareDefaultStructors(SweetBattery);
++	OSDeclareDefaultStructors(BegoniaBattery);
 +public:
 +	IOWorkLoop          *fBatWL;
 +	IOTimerEventSource  *fBatTimer;
@@ -2977,10 +2977,10 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	void publishState(void);
 +};
 +
-+OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
++OSDefineMetaClassAndStructors(BegoniaBattery, IOPMPowerSource);
 +
 +void
-+SweetBattery::publishState(void)
++BegoniaBattery::publishState(void)
 +{
 +	uint32_t pct = gBat.pct < 5u ? 5u : (gBat.pct > 100u ? 100u : gBat.pct);
 +	setBatteryInstalled(true);
@@ -3006,9 +3006,9 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +}
 +
 +void
-+SweetBattery::tick(OSObject *owner, IOTimerEventSource *sender)
++BegoniaBattery::tick(OSObject *owner, IOTimerEventSource *sender)
 +{
-+	SweetBattery *b = OSDynamicCast(SweetBattery, owner);
++	BegoniaBattery *b = OSDynamicCast(BegoniaBattery, owner);
 +	if (b == NULL) {
 +		return;
 +	}
@@ -3020,29 +3020,39 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	sender->setTimeoutMS(gBat.chr != was_chr ? 2000 : 20000);
 +}
 +
-+static SweetBattery *gSweetBattery;
++static BegoniaBattery *gBegoniaBattery;
 +
 +extern "C" void
-+SweetBatteryPublish(void)
++BegoniaBatteryPublish(void)
 +{
 +	uint32_t on = 1;
 +	(void)PE_parse_boot_argn("begoniabat", &on, sizeof(on));
-+	if (!on || gSweetBattery != NULL || !sweet_board_begonia()) {
++	if (!on || gBegoniaBattery != NULL || !sweet_board_begonia()) {
 +		return;
 +	}
 +	if (!bat_sample()) {
 +		IOLog("BEGONIA BAT: no battery voltage (raw %u): not published\n", gBat.raw);
 +		return;
 +	}
++	/* Bergamota's built-in SweetBattery publishes a static 100 % (its real path reads a Qualcomm PM6150): off on begonia,
++	 * so powerd sees one power source, this one */
++	OSDictionary *sm = IOService::serviceMatching("SweetBattery");
++	IOService *old = sm ? IOService::copyMatchingService(sm) : NULL;
++	OSSafeReleaseNULL(sm);
++	if (old != NULL) {
++		old->terminate();
++		old->release();
++		IOLog("BEGONIA BAT: Bergamota's static SweetBattery terminated\n");
++	}
 +	IOService *plat = IOService::getPlatform();
-+	SweetBattery *b = OSTypeAlloc(SweetBattery);
++	BegoniaBattery *b = OSTypeAlloc(BegoniaBattery);
 +	if (plat == NULL || b == NULL || !b->init()) {
 +		OSSafeReleaseNULL(b);
 +		return;
 +	}
 +	b->setName("AppleSmartBattery");
 +	b->fBatWL = IOWorkLoop::workLoop();
-+	b->fBatTimer = b->fBatWL ? IOTimerEventSource::timerEventSource(b, &SweetBattery::tick) : NULL;
++	b->fBatTimer = b->fBatWL ? IOTimerEventSource::timerEventSource(b, &BegoniaBattery::tick) : NULL;
 +	if (b->fBatTimer == NULL || b->fBatWL->addEventSource(b->fBatTimer) != kIOReturnSuccess || !b->attach(plat)) {
 +		OSSafeReleaseNULL(b->fBatTimer);
 +		OSSafeReleaseNULL(b->fBatWL);
@@ -3052,18 +3062,18 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	b->publishState();
 +	b->registerService();
 +	b->fBatTimer->setTimeoutMS(20000);
-+	gSweetBattery = b;          /* kept for the life of the kernel */
++	gBegoniaBattery = b;          /* kept for the life of the kernel */
 +	IOLog("BEGONIA BAT: battery published: %u mV (raw %u), %u %%, charger %s\n", gBat.mv, gBat.raw, gBat.pct,
 +	    gBat.chr ? "in" : "out");
 +}
 +
 +extern "C" void
-+SweetBatteryReport(void)
++BegoniaBatteryReport(void)
 +{
 +	bool ok = bat_sample();
 +	IOLog("BEGONIA BAT: %s %u mV (raw %u), estimate %u %%, charger %s, reads %u fails %u, service %s\n",
 +	    ok ? "read" : "FAILED", gBat.mv, gBat.raw, gBat.pct, gBat.chr ? "in" : "out", gBat.reads, gBat.fails,
-+	    gSweetBattery ? "published" : "none");
++	    gBegoniaBattery ? "published" : "none");
 +}
  #endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
