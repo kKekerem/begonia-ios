@@ -138,6 +138,15 @@ diff --git a/bsd/dev/begonia_drivers.h b/bsd/dev/begonia_drivers.h
  void begonia_mali_note_cache_ns(uint64_t ns);     /* 25 Nov: SweetMali cache sync time, for the GPU stats */
  void begonia_mali_note_client(int delta);
  void begonia_mali_note_buffer(uint64_t addr, uint64_t size);
+@@ -50,6 +53,8 @@ void begonia_mali_mmu_set_memattr(uint32_t lo, uint32_t hi);
+ bool begonia_mali_mmu_lookup(uint64_t gpu_va, uint64_t *pa);
+ 
+ void SweetMaliPublish(void);
++void SweetBatteryPublish(void);       /* 963: the battery (IOPMPowerSource) from the MT6359 */
++void SweetBatteryReport(void);        /* 963: USB console "bat" */
+ 
+ #ifdef __cplusplus
+ }
 diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 --- a/bsd/dev/begonia_mali.c
 +++ b/bsd/dev/begonia_mali.c
@@ -634,7 +643,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  
  void begonia_usb_init(void);
  
-@@ -1055,16 +1074,1184 @@ parse_hex(const char *s, uint32_t *out)
+@@ -1055,16 +1074,1186 @@ parse_hex(const char *s, uint32_t *out)
  	return digits > 0;
  }
  
@@ -1768,6 +1777,8 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
 +		proc_iterate(PROC_ALLPROCLIST, smp_cb, NULL, NULL, NULL);
 +	} else if (strcmp(line, "cpufreq") == 0) {
 +		cpufreq_report();
++	} else if (strcmp(line, "bat") == 0) {
++		SweetBatteryReport();
 +	} else if (strcmp(line, "kprof") == 0 || (strncmp(line, "kprof ", 6) == 0 && parse_ints(line + 6, iv, 1))) {
 +		kprof_report(line[5] == ' ' ? (uint32_t)iv[0] : 3u);
 +	} else if (strncmp(line, "ucstat ", 7) == 0 && parse_ints(line + 7, iv, 1)) {
@@ -1820,7 +1831,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  	} else if (strcmp(line, "fb") == 0) {
  		usb_fb_start(2u);
  	} else if (strncmp(line, "fb ", 3) == 0) {
-@@ -1079,7 +2266,7 @@ usb_cmd(char *line)
+@@ -1079,7 +2268,7 @@ usb_cmd(char *line)
  		usb.reboot_at = mach_absolute_time() + delta;
  		printf("BEGONIA USB: reboot in 2 s\n");
  	} else if (strncmp(line, "peek ", 5) == 0 && parse_hex(line + 5, &pa) && (pa & 3u) == 0 &&
@@ -1829,7 +1840,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  		uint32_t page = pa & ~0xfffu;
  		if (usb.peek_va == 0 || usb.peek_page != page) {
  			usb.peek_va = ml_io_map(page, 0x1000);
-@@ -1137,6 +2324,27 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1137,6 +2326,27 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
  		printf("BEGONIA USB: ml_io_map failed\n");
  		return;
  	}
@@ -1857,7 +1868,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  	if (!usb_hw_start()) {
  		printf("BEGONIA USB: not started\n");
  		return;
-@@ -1144,7 +2352,19 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1144,7 +2354,19 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
  	nanoseconds_to_absolutetime(30ULL * NSEC_PER_SEC, &stat_gap);
  	usb.t0 = mach_absolute_time();
  	next_stat = usb.t0 + stat_gap;
@@ -1877,7 +1888,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  		usb_bus_poll();
  		ep0_poll();
  		if (usb.configured) {
-@@ -1153,6 +2373,9 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1153,6 +2375,9 @@ begonia_usb_thread(void *arg __unused, wait_result_t wr __unused)
  				usb_tx_poll();
  			}
  		}
@@ -1887,7 +1898,7 @@ diff --git a/bsd/dev/begonia_usb.c b/bsd/dev/begonia_usb.c
  		if (usb.reboot_at != 0 && mach_absolute_time() >= usb.reboot_at) {
  			usb.reboot_at = 0;
  			printf("BEGONIA USB: rebooting\n");
-@@ -1186,6 +2409,7 @@ begonia_usb_init(void)
+@@ -1186,6 +2411,7 @@ begonia_usb_init(void)
  		return;
  	}
  	if (kernel_thread_start(begonia_usb_thread, NULL, &thread) == KERN_SUCCESS) {
@@ -2711,15 +2722,22 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,14 @@
  #include "SweetSurface.h"
  #include "../../../bsd/dev/sweet_board.h"
  #include "../../../bsd/dev/begonia_drivers.h"
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <IOKit/pwr_mgt/IOPM.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
++#ifndef kIOPMMessageBatteryStatusHasChanged
++#define kIOPMMessageBatteryStatusHasChanged iokit_family_msg(sub_iokit_pmu, 0x100)
++#endif
 +extern "C" void proc_selfname(char *buf, int size);   /* bsd/kern/kern_proc.c (959: the compositor's queue) */
  
  #define MALI_BUFFERS        2048u
  #define MALI_BUFFER_MAX     (256ull << 20)
-@@ -95,6 +96,7 @@ class SweetMaliUserClient : public IOUserClient {
+@@ -95,6 +103,7 @@ class SweetMaliUserClient : public IOUserClient {
  	struct mali_gem_slot *fBos;
  	uint32_t fNextBo;
  	bool fClosed;
@@ -2727,7 +2745,15 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  
  	struct mali_gem_slot *boSlot(uint32_t handle);
  	void freeSlot(struct mali_gem_slot *b);
-@@ -151,6 +153,11 @@ bool SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt
+@@ -140,6 +149,7 @@ extern "C" void SweetMaliPublish(void)
+ 		    SWEET_MALI_SERVICE_NAME, begonia_mali_gpu_id(), begonia_mali_va_bits());
+ 	}
+ 	svc->release();
++	SweetBatteryPublish();
+ }
+ 
+ bool SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+@@ -151,6 +161,11 @@ bool SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt
  		return false;
  	}
  	fTask = owningTask;
@@ -2739,7 +2765,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	fBos = (struct mali_gem_slot *)IOMallocZeroData(sizeof(struct mali_gem_slot) * MALI_BUFFERS);
  	if (fBos == NULL) {
  		return false;
-@@ -196,6 +203,7 @@ void SweetMaliUserClient::freeSlot(struct mali_gem_slot *b)
+@@ -196,6 +211,7 @@ void SweetMaliUserClient::freeSlot(struct mali_gem_slot *b)
  
  IOReturn SweetMaliUserClient::clientClose(void)
  {
@@ -2747,7 +2773,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	IOLockLock(gMaliClientLock);
  	if (!fClosed) {
  		fClosed = true;
-@@ -432,7 +440,7 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
+@@ -432,7 +448,7 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
  			/* only CPU-cacheable surfaces: wrapped client memory and pool surfaces are mapped write-back; every other
  			 * IOSurface is write-combined (SweetSurface mapCache), where a DC loop over megabytes per job only cost time */
  			bool cached = b->surface != NULL && b->kva != NULL && b->size != 0u &&
@@ -2756,7 +2782,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  			if (!after) {
  				if (cached) {
  					mali_cache_range(b->kva, b->size, false);
-@@ -443,6 +451,12 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
+@@ -443,6 +459,12 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
  			if (cached && !b->readonly) {
  				mali_cache_range(b->kva, b->size, true);
  			}
@@ -2769,7 +2795,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  			/* display-sized surfaces only: the compositor's framebuffers (828x1792 here) */
  			if (fragment && b->surface != NULL && !b->readonly && b->surface->width >= 600u &&
  			    b->surface->height >= 1200u) {
-@@ -467,7 +481,7 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
+@@ -467,7 +489,7 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
  	syncSubmitSurfaces(r, cnt, false, 0u, fragment);
  	__asm__ volatile ("dsb sy" ::: "memory");     /* write-combined descriptor/vertex writes drained before the job */
  	uint64_t t1 = mach_absolute_time();
@@ -2778,7 +2804,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	if (seq == 0u) {
  		return kIOReturnError;
  	}
-@@ -479,9 +493,21 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
+@@ -479,9 +501,21 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
  	return kIOReturnSuccess;
  }
  
@@ -2800,7 +2826,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	union {
  		struct sweet_mali_gem_close close;
  		struct sweet_mali_submit submit;
-@@ -531,6 +557,18 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+@@ -531,6 +565,18 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  		return ret;
  	}
  
@@ -2819,6 +2845,228 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	IOLockLock(gMaliClientLock);
  	switch (selector) {
  	case SWEET_MALI_SEL_GET_PARAM:
+@@ -608,4 +654,221 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+ 	}
+ 	return ret;
+ }
++
++/*
++ * 3 Dec 2026 (Loxy 963): the battery, for iOS. powerd and SpringBoard read the charge from an IOPMPowerSource; the phone's
++ * MT6359 PMIC gives the battery voltage (AUXADC channel 0, BATSNS: 15 bits of 1.8 V through a 7:2 divider) and whether a
++ * charger is present (CHR_CON0 bit 0, RGS_CHRDET). The charge is estimated from the voltage on a 4.4 V Li-ion curve,
++ * smoothed, and never reported under 5 % and never "critical": a misread must not make powerd shut the phone down.
++ * begoniabat=0 turns it off; the USB console's "bat" prints what it reads.
++ */
++#define BAT_AUXADC_RQST0   0x1108u      /* MT6359_AUXADC_RQST0: bit n requests channel n */
++#define BAT_AUXADC_ADC0    0x1088u      /* MT6359_AUXADC_ADC0: channel 0 result, bit 15 ready */
++#define BAT_CHR_CON0       0x0a88u      /* MT6359_CHR_CON0: bit 0 RGS_CHRDET */
++
++static const struct { uint16_t mv, pct; } bat_curve[] = {
++	{ 3500, 0 }, { 3630, 5 }, { 3670, 10 }, { 3695, 15 }, { 3715, 20 }, { 3735, 25 }, { 3750, 30 }, { 3765, 35 },
++	{ 3780, 40 }, { 3800, 45 }, { 3820, 50 }, { 3850, 55 }, { 3890, 60 }, { 3930, 65 }, { 3980, 70 }, { 4030, 75 },
++	{ 4090, 80 }, { 4150, 85 }, { 4220, 90 }, { 4300, 95 }, { 4380, 100 },
++};
++
++static struct {
++	uint32_t mv, raw, reads, fails;
++	bool     chr, have;
++	uint32_t pct;           /* smoothed, 0..100 */
++} gBat;
++
++static bool
++bat_read_mv(uint32_t *mv, uint32_t *raw_out)
++{
++	uint64_t sum = 0;
++	uint32_t n = 0;
++	for (int k = 0; k < 4; k++) {
++		uint32_t v = 0;
++		if (!begonia_pmic_write(BAT_AUXADC_RQST0, 1u)) {
++			return false;
++		}
++		IODelay(60);
++		bool ok = false;
++		for (int t = 0; t < 40; t++) {
++			if (begonia_pmic_read(BAT_AUXADC_ADC0, &v) && (v & 0x8000u)) {
++				ok = true;
++				break;
++			}
++			IODelay(50);
++		}
++		if (ok) {
++			sum += v & 0x7fffu;
++			n++;
++		}
++	}
++	if (n == 0) {
++		return false;
++	}
++	uint32_t raw = (uint32_t)(sum / n);
++	uint32_t m = (uint32_t)(((uint64_t)raw * 1800u * 7u) / (2u * 32768u));
++	if (raw_out) {
++		*raw_out = raw;
++	}
++	if (m < 2800u || m > 4700u) {
++		return false;
++	}
++	*mv = m;
++	return true;
++}
++
++static uint32_t
++bat_pct_of(uint32_t mv)
++{
++	const uint32_t n = sizeof(bat_curve) / sizeof(bat_curve[0]);
++	if (mv <= bat_curve[0].mv) {
++		return 0;
++	}
++	if (mv >= bat_curve[n - 1].mv) {
++		return 100;
++	}
++	for (uint32_t i = 1; i < n; i++) {
++		if (mv < bat_curve[i].mv) {
++			uint32_t m0 = bat_curve[i - 1].mv, m1 = bat_curve[i].mv, p0 = bat_curve[i - 1].pct, p1 = bat_curve[i].pct;
++			return p0 + (p1 - p0) * (mv - m0) / (m1 - m0);
++		}
++	}
++	return 100;
++}
++
++/* one sample: true when the voltage was read; gBat holds the smoothed charge */
++static bool
++bat_sample(void)
++{
++	uint32_t mv = 0, raw = 0, c = 0;
++	bool chr = begonia_pmic_read(BAT_CHR_CON0, &c) && (c & 1u);
++	gBat.reads++;
++	if (!bat_read_mv(&mv, &raw)) {
++		gBat.fails++;
++		gBat.raw = raw;
++		gBat.chr = chr;
++		return false;
++	}
++	/* the terminal voltage sits above the open-circuit one while charging and below it under load */
++	uint32_t ocv = chr ? (mv > 150u ? mv - 150u : 0u) : mv + 30u;
++	uint32_t p = bat_pct_of(ocv);
++	if (chr && mv >= 4350u) {
++		p = 100;
++	}
++	if (!gBat.have) {
++		gBat.pct = p;
++		gBat.have = true;
++	} else if (chr) {
++		uint32_t t = (gBat.pct * 3u + p) / 4u;
++		gBat.pct = t > gBat.pct ? t : gBat.pct;                 /* charging: never down */
++	} else {
++		uint32_t t = (gBat.pct * 3u + p) / 4u;
++		if (t < gBat.pct) {
++			gBat.pct = gBat.pct - (gBat.pct - t > 2u ? 2u : gBat.pct - t);   /* at most 2 % a sample */
++		}
++	}
++	gBat.mv = mv;
++	gBat.raw = raw;
++	gBat.chr = chr;
++	return true;
++}
++
++class SweetBattery : public IOPMPowerSource
++{
++	OSDeclareDefaultStructors(SweetBattery);
++public:
++	IOWorkLoop          *fBatWL;
++	IOTimerEventSource  *fBatTimer;
++	static void tick(OSObject *owner, IOTimerEventSource *sender);
++	void publishState(void);
++};
++
++OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
++
++void
++SweetBattery::publishState(void)
++{
++	uint32_t pct = gBat.pct < 5u ? 5u : (gBat.pct > 100u ? 100u : gBat.pct);
++	setBatteryInstalled(true);
++	setExternalConnected(gBat.chr);
++	setExternalChargeCapable(gBat.chr);
++	setIsCharging(gBat.chr && pct < 100u);
++	setAtWarnLevel(false);
++	setAtCriticalLevel(false);
++	setMaxCapacity(100);
++	setCurrentCapacity(pct);
++	setVoltage(gBat.mv);
++	setAmperage(0);
++	setCycleCount(1);
++	setLocation(1);
++	updateStatus();
++	setProperty("FullyCharged", gBat.chr && pct >= 100u);
++	setProperty("DesignCapacity", 4500ULL, 32);
++	setProperty("NominalChargeCapacity", 4500ULL, 32);
++	setProperty("AppleRawMaxCapacity", 4500ULL, 32);
++	setProperty("AppleRawCurrentCapacity", (unsigned long long)(4500u * pct / 100u), 32);
++	setProperty("Temperature", 2500ULL, 32);
++	messageClients(kIOPMMessageBatteryStatusHasChanged);
++}
++
++void
++SweetBattery::tick(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetBattery *b = OSDynamicCast(SweetBattery, owner);
++	if (b == NULL) {
++		return;
++	}
++	bool was_chr = gBat.chr;
++	uint32_t was = gBat.pct;
++	if (bat_sample() && (gBat.pct != was || gBat.chr != was_chr)) {
++		b->publishState();
++	}
++	sender->setTimeoutMS(gBat.chr != was_chr ? 2000 : 20000);
++}
++
++static SweetBattery *gSweetBattery;
++
++extern "C" void
++SweetBatteryPublish(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("begoniabat", &on, sizeof(on));
++	if (!on || gSweetBattery != NULL || !sweet_board_begonia()) {
++		return;
++	}
++	if (!bat_sample()) {
++		IOLog("BEGONIA BAT: no battery voltage (raw %u): not published\n", gBat.raw);
++		return;
++	}
++	IOService *plat = IOService::getPlatform();
++	SweetBattery *b = OSTypeAlloc(SweetBattery);
++	if (plat == NULL || b == NULL || !b->init()) {
++		OSSafeReleaseNULL(b);
++		return;
++	}
++	b->setName("AppleSmartBattery");
++	b->fBatWL = IOWorkLoop::workLoop();
++	b->fBatTimer = b->fBatWL ? IOTimerEventSource::timerEventSource(b, &SweetBattery::tick) : NULL;
++	if (b->fBatTimer == NULL || b->fBatWL->addEventSource(b->fBatTimer) != kIOReturnSuccess || !b->attach(plat)) {
++		OSSafeReleaseNULL(b->fBatTimer);
++		OSSafeReleaseNULL(b->fBatWL);
++		b->release();
++		return;
++	}
++	b->publishState();
++	b->registerService();
++	b->fBatTimer->setTimeoutMS(20000);
++	gSweetBattery = b;          /* kept for the life of the kernel */
++	IOLog("BEGONIA BAT: battery published: %u mV (raw %u), %u %%, charger %s\n", gBat.mv, gBat.raw, gBat.pct,
++	    gBat.chr ? "in" : "out");
++}
++
++extern "C" void
++SweetBatteryReport(void)
++{
++	bool ok = bat_sample();
++	IOLog("BEGONIA BAT: %s %u mV (raw %u), estimate %u %%, charger %s, reads %u fails %u, service %s\n",
++	    ok ? "read" : "FAILED", gBat.mv, gBat.raw, gBat.pct, gBat.chr ? "in" : "out", gBat.reads, gBat.fails,
++	    gSweetBattery ? "published" : "none");
++}
+ #endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
