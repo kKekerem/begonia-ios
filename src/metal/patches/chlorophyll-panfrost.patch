@@ -372,7 +372,7 @@ index d36d906..75164b7 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..4299445 100644
+index b3a614e..a0bd5dd 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -1172,7 +1172,7 @@ index b3a614e..4299445 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,8 +2154,214 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,8 +2154,220 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -1253,7 +1253,12 @@ index b3a614e..4299445 100644
 +   }
 +   uint32_t *rgba = (Y && C && w && h && cw && ch) ? malloc((size_t)w * h * 4) : NULL;
 +   if (rgba) {
-+      for (unsigned y = 0; y < h; y++) {
++      /* 964: in 16-row bands over every core (a 1080x2340 app snapshot took ~25 ms on one, at the start of each app
++       * launch and switch); the bands only read the planes and write their own rows */
++      const size_t nband = (h + 15) / 16;
++      dispatch_apply(nband, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
++      const unsigned y0 = (unsigned)band * 16u, y1 = y0 + 16u < h ? y0 + 16u : h;
++      for (unsigned y = y0; y < y1; y++) {
 +         const uint8_t *yr = Y + (size_t)y * ys;
 +         size_t cy = y / sy < ch ? y / sy : ch - 1;
 +         const uint8_t *cr = C + cy * cs;
@@ -1267,6 +1272,7 @@ index b3a614e..4299445 100644
 +            o[x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xff000000u;   // RGBA8 bytes: R, G, B, A
 +         }
 +      }
++      });
 +      char why[256] = { 0 };
 +      const unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
 +      if (rwa_texture_write(_tex, 0, 0, org, sz, rgba, (size_t)w * 4, why, sizeof(why)) != 0)
@@ -1387,7 +1393,7 @@ index b3a614e..4299445 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2385,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1675,16 +2391,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  - (struct rwa_texture *)rwaTexture
  {
@@ -1434,7 +1440,7 @@ index b3a614e..4299445 100644
        bg_lock();
        char why[256] = { 0 };
        const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1771,6 +2507,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1771,6 +2513,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -1443,7 +1449,7 @@ index b3a614e..4299445 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1897,16 +2635,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,16 +2641,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1481,7 +1487,7 @@ index b3a614e..4299445 100644
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-@@ -1951,8 +2710,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +2716,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
