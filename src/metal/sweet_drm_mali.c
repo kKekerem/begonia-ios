@@ -49,6 +49,51 @@ static unsigned g_nmaps;
 static char g_wait_err[192];
 static unsigned g_wait_err_n;
 
+/*
+ * 966 (3 Dec 2026): GEM handles are per DRM file on Linux, but here every Mesa device of a process (backboardd opens
+ * several) shares the one SweetMali connection, and the kernel hands an already imported IOSurface back under the
+ * handle it has (SWEET_MALI_SBO_EXISTING). Device B closing that handle freed it under device A, the kernel gave the
+ * number to A's next buffer, and A's panfrost_bo for it still held the surface's CPU mapping: the transient pool wrote
+ * its job descriptors there (backboardd SIGBUS on a read-only surface mapping, or SIGSEGV once it was gone, in
+ * pan_preload_fb_part; the compositor restarted). So the holders of each handle are tracked per device fd: CREATE_BO
+ * and GET_BO_OFFSET (Mesa's first import of a handle in a device) add one, a close drops it, and the kernel's
+ * GEM_CLOSE goes out only when the last device let go.
+ */
+#define HOLD_HANDLES 4096u
+static uint64_t g_hold[HOLD_HANDLES];
+static int g_hold_fd[64];
+static unsigned g_hold_nfd;
+
+static uint64_t hold_bit(int fd)
+{
+	for (unsigned i = 0; i < g_hold_nfd; i++)
+		if (g_hold_fd[i] == fd) return 1ull << i;
+	if (g_hold_nfd < 63u) { g_hold_fd[g_hold_nfd] = fd; return 1ull << g_hold_nfd++; }
+	return 1ull << 63;      /* more devices than that share one bit (never seen: backboardd opens a handful) */
+}
+
+static void hold_add(int fd, uint32_t h)
+{
+	if (h == 0u || h >= HOLD_HANDLES) return;
+	pthread_mutex_lock(&g_lock);
+	g_hold[h] |= hold_bit(fd);
+	pthread_mutex_unlock(&g_lock);
+}
+
+/* 1: really close it in the kernel (last holder, or a handle nobody registered) */
+static int hold_release(int fd, uint32_t h)
+{
+	if (h == 0u || h >= HOLD_HANDLES) return 1;
+	pthread_mutex_lock(&g_lock);
+	int last = 1;
+	if (g_hold[h] != 0u) {
+		g_hold[h] &= ~hold_bit(fd);
+		last = g_hold[h] == 0u;
+	}
+	pthread_mutex_unlock(&g_lock);
+	return last;
+}
+
 EXPORT int drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t *first);
 HIDDEN void sweet_sobj_mark_pending(uint32_t h, uint64_t seq);
 
@@ -237,6 +282,9 @@ EXPORT int drmIoctl(int fd, unsigned long request, void *arg)
 	uint32_t nr = (uint32_t)(request & 0xffu);
 	int r = -ENOSYS;
 	if (nr == DRM_IOCTL_GEM_CLOSE_NR) {
+		/* 966: only the last device holding the handle closes it (see g_hold) */
+		if (arg && !hold_release(fd, ((struct sweet_mali_gem_close *)arg)->handle))
+			return 0;
 		r = sweet_call(SWEET_MALI_SEL_GEM_CLOSE, arg, sizeof(struct sweet_mali_gem_close));
 	} else if (nr == SWEET_MALI_SEL_SUBMIT) {
 		r = arg ? submit_panfrost((struct sweet_mali_submit *)arg) : -EINVAL;
@@ -249,6 +297,12 @@ EXPORT int drmIoctl(int fd, unsigned long request, void *arg)
 		if (r == -EBUSY) r = -ETIMEDOUT;
 	} else if (nr >= 0x42u && nr <= 0x48u) {
 		r = sweet_call(nr, arg, sel_size(nr));
+		/* 966: a device takes a handle: a new buffer (CREATE_BO: handle at +8) or its first import of one (GET_BO_OFFSET:
+		 * handle at +0, Mesa's panfrost_kmod_bo_import) */
+		if (r == 0 && arg && nr == SWEET_MALI_SEL_CREATE_BO)
+			hold_add(fd, ((const uint32_t *)arg)[2]);
+		else if (r == 0 && arg && nr == SWEET_MALI_SEL_GET_BO_OFF)
+			hold_add(fd, ((const uint32_t *)arg)[0]);
 	}
 	if (r < 0) { errno = -r; return -1; }
 	return 0;
@@ -266,7 +320,8 @@ EXPORT int drmCommandNone(int fd, unsigned long idx)
 EXPORT int drmCloseBufferHandle(int fd, uint32_t handle)
 {
 	struct sweet_mali_gem_close c = { .handle = handle };
-	(void)fd;
+	if (!hold_release(fd, handle))
+		return 0;       /* 966: another device still holds it (see g_hold) */
 	int r = sweet_call(SWEET_MALI_SEL_GEM_CLOSE, &c, sizeof(c));
 	if (r < 0) { errno = -r; return -1; }
 	return 0;
