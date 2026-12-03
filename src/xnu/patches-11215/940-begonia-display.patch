@@ -1959,7 +1959,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  
  /*
   * 0228: per-frame trace for frame pacing (sysctl kern.sweet_fb_trace). One record per swap id (ring of 128, index id & 127):
-@@ -317,6 +356,41 @@ public:
+@@ -317,6 +356,45 @@ public:
  	uint32_t      fZcCount, fZcNo[8], fZcNoNext, fZcWhySeen;
  	uint64_t      fZcFrames, fCopyFrames;
  	bool          zcPresent(const uint8_t *rec, uint32_t mask);
@@ -1992,6 +1992,10 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	uint64_t      fBdQAbs;
 +	bool          fBdQOK;
 +	uint64_t      fBdOldSof[4];     /* the frame start from which the OVL no longer scans it (0: unknown: by ticks) */
++	uint32_t      fBdOldBy[4];      /* 965: the swap id that replaced it (that swap has latched once it is released) */
++	uint32_t      fBdConflicts, fBdConfW, fBdSame, fBdSwWaits, fBdSwTimeouts;   /* 965 */
++	bool          fBdSwSync;        /* 965: honest SwapWait in direct scan-out (begoniaswapsync, default 1) */
++	void          bdMarkDone(uint32_t id);
 +	IOTimerEventSource *fBdNote;
 +	uint64_t      fBdNoteStamp;
 +	static void   bdNoteFired(OSObject *owner, IOTimerEventSource *sender);
@@ -2001,7 +2005,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/*
  	 * Scan-out copy (patch 0235, boot-arg sweetfb_scancopy=1, direct mode): CoreAnimation's IOMFBFlipBook keeps one swap
  	 * in flight and recycles the surface of swap N-1 as soon as swap N is reported complete, assuming N-1 left the glass.
-@@ -392,6 +466,8 @@ public:
+@@ -392,6 +470,8 @@ public:
  		uint64_t emptySwaps, emptyKept;                         /* 0233: swaps with no layer / of those, the ones that kept the frame */
  		uint64_t scanCopies, scanCopyAbs, scanCopyMaxAbs;       /* 0235: frames copied to a scan-out buffer, their time */
  		uint64_t scanGpuCopies, scanGpuFallbacks;               /* 0240: of those, copied by the GPU / by the CPU after a GPU failure */
@@ -2010,7 +2014,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		uint64_t scanGpuSubmitFails, scanGpuLate, scanGpuWaitMaxAbs; /* 0247: blits not submitted / not landed in 1 s; longest wait */
  	} fSt, fStPrev;
  	/*
-@@ -473,6 +549,17 @@ public:
+@@ -473,6 +553,17 @@ public:
  	vm_offset_t   fBlPwm;           /* begonia MT6785 disp_pwm0 @ 0x1100e000 */
  	uint32_t      fBlPwmPeriod;
  	bool          begoniaPwmWrite(uint32_t high);
@@ -2028,7 +2032,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	void          blInit(void);
  	bool          blStep(int dir);
  	bool          blSet(bool on);   /* 0242: the backlight straight to iOS's state (no ramp), retried; false: it did not take */
-@@ -485,6 +572,7 @@ public:
+@@ -485,6 +576,7 @@ public:
  	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
  	IOMemoryMap  *fMap;
  	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
@@ -2036,7 +2040,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	IOLock       *fLock;            /* swaps and client list */
  	OSArray      *fClients;
  	uint32_t      fSwapID;
-@@ -815,11 +903,97 @@ AppleCLCD::start(IOService *provider)
+@@ -815,11 +907,104 @@ AppleCLCD::start(IOService *provider)
  			IOLog("SWEET FB: backlight fade off (sweetfb_blfade=0): black in one step\n");
  		}
  	}
@@ -2058,6 +2062,13 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +			if (fBegonia && bd && fLogicalW == fWidth && fLogicalH == fHeight) {
 +				if (sweet_lowpool_setup(fPhys, (uint64_t)fRowBytes * fHeight, fLogicalW, fLogicalH)) {
 +					fBd = true;
++					{
++						int bss = 1, dep = 2;     /* 965: honest SwapWait (begoniaswapsync=0: answer at once, as before) */
++						PE_parse_boot_argn("begoniaswapsync", &bss, sizeof(bss));
++						PE_parse_boot_argn("sweetfb_swapdepth", &dep, sizeof(dep));
++						fBdSwSync = bss != 0;
++						fSwapDepth = dep <= 1 ? 1 : 2;
++					}
 +					IOLog("SWEET FB: begonia direct scan-out armed: %ux%u BGRA surfaces in the low pool are scanned in place\n",
 +					    fLogicalW, fLogicalH);
 +				} else {
@@ -2134,7 +2145,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
  	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
-@@ -877,7 +1051,8 @@ sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint3
+@@ -877,7 +1062,8 @@ sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint3
  		return ENODEV;
  	}
  	uint32_t id = __atomic_load_n(&fb->fShotId, __ATOMIC_ACQUIRE);
@@ -2144,7 +2155,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	    s->kernelAddress() != 0 && s->width >= fb->fLogicalW && s->height >= fb->fLogicalH) {
  		src = s->kernelAddress() + s->offset;
  		w = fb->fLogicalW;
-@@ -921,7 +1096,21 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -921,7 +1107,21 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	AppleCLCD *fb = (AppleCLCD *)owner;
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
@@ -2166,7 +2177,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/*
  	 * 0216: with sweetfb_vsyncalign the notification carries the time of the latest panel vsync that SwapWait saw (the
  	 * MDP latch, a real vsync of the panel) projected forward by whole periods, and the timer is re-armed for the next
-@@ -959,9 +1148,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -959,9 +1159,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		(uint32_t)stamp, (uint32_t)(stamp >> 32),
  		0, 0,
  	};
@@ -2178,7 +2189,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		IOMobileFramebufferUserClient *client =
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
-@@ -982,17 +1172,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -982,17 +1183,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		if (fb->fBlOK && fb->fBlPos != 0 && !fb->fBlOffFailed && !fb->blSet(false)) {
  			fb->fBlOffFailed = true;
  		}
@@ -2187,11 +2198,11 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  			fb->fBlackDone = true;
 -			fb->blackout();
 +			fb->blackout();         /* begonia 940: black as well, whatever the backlight did */
-+		}
-+		if (deferNote) {
-+			fb->bdArmNote();
  		}
 -		sender->setTimeoutUS(nextUS);
++		if (deferNote) {
++			fb->bdArmNote();
++		}
 +		fb->rearmVsync(sender, nextUS);
  		return;
  	}
@@ -2212,7 +2223,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
  		if (rec != NULL) {
  			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
-@@ -1001,7 +1202,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1001,7 +1213,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  			bzero(fb->fPendHold, sizeof(fb->fPendHold));
  		}
  	}
@@ -2221,7 +2232,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	IOLockUnlock(fb->fLock);
  	if (rec != NULL) {
  		fb->present(rec);
-@@ -1028,8 +1229,98 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1028,8 +1240,98 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		}
  	}
  	sweet_hold_release(taken);      /* copied: CA may render into them again */
@@ -2320,7 +2331,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	sender->setTimeoutUS(nextUS);
  }
  
-@@ -1046,11 +1337,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1046,11 +1348,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  bool
  AppleCLCD::gpuGateOpen(uint64_t now)
  {
@@ -2334,7 +2345,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	if (now - fPendAbs > cap) {
  		fSt.gpuHoldTimeouts++;
  		fPendFence = 0;
-@@ -1190,6 +1481,21 @@ AppleCLCD::statsTick(uint64_t now)
+@@ -1190,6 +1492,21 @@ AppleCLCD::statsTick(uint64_t now)
  	    c.scanGpuSubmitFails, c.scanGpuLate, sweet_abs_us(c.scanGpuWaitMaxAbs));
  	#undef PER_S
  	sweet_fb_stats_publish(line);
@@ -2356,7 +2367,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	if (fStLogSecs != 0 && (fStLogT == 0 || sweet_abs_us(now - fStLogT) >= (uint64_t)fStLogSecs * 1000000)) {
  		fStLogT = now;
  		IOLog("SWEET FB: stats %s", line);
-@@ -1286,9 +1592,25 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -1286,9 +1603,25 @@ AppleCLCD::swap(const uint8_t *rec)
  			sweet_hold(held[i], true);
  		}
  	}
@@ -2383,7 +2394,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	fPendAbs = mach_absolute_time();
  	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
  	{
-@@ -1297,12 +1619,29 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -1297,12 +1630,29 @@ AppleCLCD::swap(const uint8_t *rec)
  		tr->id = get32(rec, 0x50);
  		tr->swap = mach_absolute_time();
  	}
@@ -2416,7 +2427,52 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	memcpy(fPendHold, held, sizeof(held));
  	IOLockUnlock(fLock);
  	sweet_hold_release(dropped);
-@@ -2294,7 +2633,7 @@ AppleCLCD::scanBlitPoll(void)
+@@ -2051,6 +2401,44 @@ AppleCLCD::swapWait(uint32_t id)
+ IOReturn
+ AppleCLCD::swapWaitInner(uint32_t id)
+ {
++	if (fBd && fBdSwSync) {
++		/*
++		 * 965: begonia direct scan-out. CoreAnimation starts its next frame when this answers 0 (can_update_); on iOS 18
++		 * it does not see the +0x18 in-use hold, and with no wait here it drew into surfaces still queued for or shown
++		 * on the panel: the stripes while scrolling. Depth 2: swap N is answered once the swap before it has latched
++		 * (the surface it replaced is back), so the next frame goes to the third surface while N renders or waits;
++		 * depth 1 (sweetfb_swapdepth=1, or after repeated reuse at depth 2): once N itself has latched.
++		 * Capped at 50 ms: a stuck display must not stop the compositor.
++		 */
++		if (fPowerOff || !fBdOn || id == 0 || (int32_t)(id - __atomic_load_n(&fSwapNewest, __ATOMIC_ACQUIRE)) > 0) {
++			return kIOReturnSuccess;
++		}
++		if (fBdSwWaits++ == 0) {
++			IOLog("SWEET FB: begonia SwapWait honest (depth %u): first call, swap %u
++", fSwapDepth, id);
++		}
++		uint64_t t0 = mach_absolute_time(), lim;
++		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &lim);
++		bool waited = false;
++		for (;;) {
++			uint32_t need = fSwapDepth >= 2 ? id - 1u : id;
++			if ((int32_t)(__atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE) - need) >= 0) {
++				break;
++			}
++			if (!fBdOn || fPowerOff || mach_absolute_time() - t0 > lim) {
++				fBdSwTimeouts++;
++				fSt.swapWaitTimeouts++;
++				return kIOReturnSuccess;
++			}
++			waited = true;
++			IOSleep(1);
++		}
++		if (waited) {
++			fSt.swapWaits++;
++			fSt.swapWaitAbs += mach_absolute_time() - t0;
++		}
++		return kIOReturnSuccess;
++	}
+ 	if (!fSwapSync || !fEarly || fPowerOff || id == 0 || fSwapTimer == NULL) {
+ 		return kIOReturnSuccess;
+ 	}
+@@ -2294,7 +2682,7 @@ AppleCLCD::scanBlitPoll(void)
  	 * buffer scanned anyway, as before, so the panel cannot freeze for good.
  	 */
  	uint64_t waited = mach_absolute_time() - fScanBlitAbs;
@@ -2425,7 +2481,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		uint64_t lim;
  		nanoseconds_to_absolutetime(1000 * NSEC_PER_MSEC, &lim);
  		if (waited < lim) {
-@@ -2437,11 +2776,11 @@ AppleCLCD::scanCopyPresent(SweetSurface *s, uint32_t id)
+@@ -2437,11 +2825,11 @@ AppleCLCD::scanCopyPresent(SweetSurface *s, uint32_t id)
  			/* 0241: swapFired did not hold this swap for the GPU (it expected a GPU copy): wait for its work here */
  			uint64_t lim;
  			nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &lim);
@@ -2439,7 +2495,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  				IODelay(50);
  			}
  			fScanBlitT = -1;
-@@ -2668,6 +3007,31 @@ bool
+@@ -2668,6 +3056,31 @@ bool
  AppleCLCD::blSet(bool on)
  {
  	if (sweet_board_begonia()) {
@@ -2471,7 +2527,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		uint32_t high = on ? (((uint32_t)(fBlRaw[0] & 0xfffu) * fBlPwmPeriod + 2047u) / 4095u) : 0u;
  		if (begoniaPwmWrite(high)) {
  			fBlPos = on ? SWEET_FB_BL_STEPS : 0;
-@@ -3261,6 +3625,34 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+@@ -3261,6 +3674,34 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
  	    (s->bytesPerElement && s->bytesPerElement != 4)) {
  		return;
  	}
@@ -2506,7 +2562,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* clip the logical rect to the surface and the logical display */
  	if (w > (int32_t)s->width - sx) {
  		w = (int32_t)s->width - sx;
-@@ -3333,6 +3725,119 @@ AppleCLCD::quietConsole(void)
+@@ -3333,6 +3774,158 @@ AppleCLCD::quietConsole(void)
  	}
  }
  
@@ -2548,12 +2604,37 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	}
 +	if (s == fBdCur) {
 +		s->release();   /* the same surface again: it is already being scanned */
++		fBdSame++;
++		bdMarkDone(fCurSwapID);
 +		return true;
++	}
++	for (uint32_t i = 0; i < fBdOldN; i++) {
++		if (fBdOld[i] == s) {
++			/*
++			 * 965: the compositor drew this frame into a surface the OVL may still have been scanning (iOS 18's
++			 * IOSurfaceIsInUse does not see the +0x18 hold): the stripes while scrolling. SwapWait holds it back now;
++			 * if it still happens at depth 2 (a two-buffer swap chain), SwapWait waits for the frame's own latch.
++			 */
++			fBdConflicts++;
++			if (fBdConflicts == 1 || (fBdConflicts & 255u) == 0) {
++				IOLog("SWEET FB: begonia surface reused while scanned (%u, SwapWait depth %u, %u waits, %u timeouts)
++",
++				    fBdConflicts, fSwapDepth, fBdSwWaits, fBdSwTimeouts);
++			}
++			if (fBdSwSync && fBdSwWaits > 120 && fSwapDepth >= 2 && ++fBdConfW >= 6) {
++				fSwapDepth = 1;
++				IOLog("SWEET FB: begonia SwapWait depth 1 (at depth 2 the swap chain still drew into scanned surfaces)
++");
++			}
++			break;
++		}
 +	}
 +	if (!begonia_disp_scan((uint32_t)pa, s->bytesPerRow)) {
 +		s->release();
 +		return false;
 +	}
++	__atomic_store_n(&fSwapPrevScan, fSwapScanID, __ATOMIC_RELEASE);
++	__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
 +	sweet_hold(s, true);
 +	if (fBdCur != NULL) {
 +		bdRetire(fBdCur);
@@ -2575,15 +2656,18 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	if (fBdOldN == 4) {     /* full: the oldest has certainly left the panel */
 +		sweet_hold(fBdOld[0], false);
 +		fBdOld[0]->release();
++		bdMarkDone(fBdOldBy[0]);
 +		for (uint32_t i = 1; i < 4; i++) {
 +			fBdOld[i - 1] = fBdOld[i];
 +			fBdOldAt[i - 1] = fBdOldAt[i];
 +			fBdOldSof[i - 1] = fBdOldSof[i];
++			fBdOldBy[i - 1] = fBdOldBy[i];
 +		}
 +		fBdOldN = 3;
 +	}
 +	fBdOld[fBdOldN] = s;
 +	fBdOldAt[fBdOldN] = fVsyncCount;
++	fBdOldBy[fBdOldN] = fCurSwapID;     /* 965: bdRetire runs (from bdPresent) for the swap that replaces s */
 +	/* 962: the OVL takes the new address at the next frame start; from then on this surface is not scanned */
 +	fBdOldSof[fBdOldN] = (fBdPace && fBegoniaVs) ? begonia_disp_next_sof(mach_absolute_time(), NULL) : 0;
 +	fBdOldN++;
@@ -2603,12 +2687,23 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	while (fBdOldN != 0 && (fVsyncCount >= fBdOldAt[0] + 2u || (fBdOldSof[0] != 0 && now > fBdOldSof[0] + m))) {
 +		sweet_hold(fBdOld[0], false);
 +		fBdOld[0]->release();
++		bdMarkDone(fBdOldBy[0]);        /* 965: the swap that replaced it has latched: SwapWait answers it */
 +		for (uint32_t i = 1; i < fBdOldN; i++) {
 +			fBdOld[i - 1] = fBdOld[i];
 +			fBdOldAt[i - 1] = fBdOldAt[i];
 +			fBdOldSof[i - 1] = fBdOldSof[i];
++			fBdOldBy[i - 1] = fBdOldBy[i];
 +		}
 +		fBdOldN--;
++	}
++}
++
++/* 965: swap `id` has latched (or will never hold the compositor's surface): SwapWait may answer it */
++void
++AppleCLCD::bdMarkDone(uint32_t id)
++{
++	if (id != 0 && (int32_t)(id - __atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE)) > 0) {
++		__atomic_store_n(&fSwapDone, id, __ATOMIC_RELEASE);
 +	}
 +}
 +
@@ -2626,7 +2721,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::present(const uint8_t *rec)
  {
-@@ -3345,6 +3850,13 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -3345,6 +3938,16 @@ AppleCLCD::present(const uint8_t *rec)
  		fEmptyBlackArmed = false;
  		return;         /* scanned in place */
  	}
@@ -2637,10 +2732,13 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	if (fBdOn) {
 +		bdStop();       /* 960: this frame takes the copy path: the OVL goes back to the panel memory */
 +	}
++	if (fBd) {
++		bdMarkDone(fCurSwapID);         /* 965: a copied frame does not keep the compositor's surface */
++	}
  	/*
  	 * 0233: 0227 blanks on a layerless swap, meant for the first swap after a wake. With the Metal compositor such swaps
  	 * also come mid-session; blanking then left the screen black until something redrew it (the power button). Only
-@@ -3436,6 +3948,22 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -3436,6 +4039,22 @@ AppleCLCD::present(const uint8_t *rec)
  				}
  			}
  		}
@@ -2663,7 +2761,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  		if (w <= 0 || h <= 0) {
  			w = (int32_t)s->width;
-@@ -3590,18 +4118,30 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+@@ -3590,18 +4209,30 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  
  static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
  
@@ -2695,7 +2793,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		outCount = 1;
  		break;
  	case kSweetFBSwapBegin:
-@@ -3675,6 +4215,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -3675,6 +4306,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -2703,7 +2801,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  			IOLockLock(fFB->fLock);
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
-@@ -3683,8 +4224,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -3683,8 +4315,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  				fFB->fBlackDone = false;
  				fFB->fBlOffFailed = false;      /* 0242: every request tries the backlight again */
  				fFB->fDirty = true;     /* on: redraw the latest frame */
