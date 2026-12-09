@@ -1,3 +1,30 @@
+diff --git a/air/air_intrinsics.c b/air/air_intrinsics.c
+index 004d327..f7ad57e 100644
+--- a/air/air_intrinsics.c
++++ b/air/air_intrinsics.c
+@@ -564,6 +564,22 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       r = nir_unpack_unorm_4x8(&c->b, a[0]);
+       if (air_nir_bit_size(c, in->base.type) == 16)
+          r = nir_f2f16(&c->b, r);
++   } else if (!strcmp(op, "pack") && n->num >= 2 &&
++              !strcmp(n->part[1], "unorm4x8")) {
++      /* 967 (9 Dec 2026): the inverse, Metal's pack_float_to_unorm4x8 (here
++       * with a half4 argument, air.pack.unorm4x8.v4f16, which SpringBoard's
++       * pipelines use and which was refused 65 times a boot). Each component
++       * is clamped to [0, 1], scaled by 255 and rounded to nearest even, and
++       * component 0 goes to the LOW byte -- GLSL's packUnorm4x8. Spelled out
++       * in plain ALU ops instead of nir_pack_unorm_4x8, so no back end has to
++       * lower or implement that opcode. */
++      nir_def *v = a[0];
++      if (v->bit_size != 32)
++         v = nir_f2f32(&c->b, v);
++      nir_def *q = nir_f2u32(&c->b, nir_fround_even(&c->b, nir_fmul_imm(&c->b, nir_fsat(&c->b, v), 255.0)));
++      r = nir_channel(&c->b, q, 0);
++      for (unsigned k = 1; k < 4 && k < q->num_components; k++)
++         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, nir_channel(&c->b, q, k), 8 * k));
+    } else if (!strcmp(op, "convert")) {
+       /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
+       if (n->num < 5) {
 diff --git a/air/air_metal.c b/air/air_metal.c
 index 67912be..d461943 100644
 --- a/air/air_metal.c
