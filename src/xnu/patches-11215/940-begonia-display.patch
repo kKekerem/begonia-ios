@@ -128,7 +128,7 @@ diff --git a/bsd/dev/begonia_autotest.c b/bsd/dev/begonia_autotest.c
 diff --git a/bsd/dev/begonia_drivers.h b/bsd/dev/begonia_drivers.h
 --- a/bsd/dev/begonia_drivers.h
 +++ b/bsd/dev/begonia_drivers.h
-@@ -34,6 +34,10 @@ void begonia_mali_unmap_range(uint64_t gpu_va, uint64_t size);
+@@ -34,6 +34,13 @@ void begonia_mali_unmap_range(uint64_t gpu_va, uint64_t size);
  void begonia_mali_mmu_flush(void);
  uint64_t begonia_mali_submit(uint64_t jc_va, bool fragment);
  bool begonia_mali_wait(uint64_t seq, uint64_t timeout_ns);
@@ -136,10 +136,13 @@ diff --git a/bsd/dev/begonia_drivers.h b/bsd/dev/begonia_drivers.h
 +uint64_t begonia_mali_submit_prio(uint64_t jc_va, bool fragment, bool compositor);   /* 959 */
 +uint64_t begonia_mali_done_seq(void);        /* 950: last job finished */
 +bool begonia_mali_seq_done(uint64_t seq);    /* 966: that one job finished (done ring) */
++/* 967: a job that may not start yet. gate(ctx, false): may it run now? gate(ctx, true): it ran (or never will): free ctx */
++typedef bool (*begonia_mali_gate_t)(void *ctx, bool finish);
++uint64_t begonia_mali_submit_gated(uint64_t jc_va, bool fragment, bool compositor, begonia_mali_gate_t gate, void *ctx);
  void begonia_mali_note_cache_ns(uint64_t ns);     /* 25 Nov: SweetMali cache sync time, for the GPU stats */
  void begonia_mali_note_client(int delta);
  void begonia_mali_note_buffer(uint64_t addr, uint64_t size);
-@@ -50,6 +54,8 @@ void begonia_mali_mmu_set_memattr(uint32_t lo, uint32_t hi);
+@@ -50,6 +57,8 @@ void begonia_mali_mmu_set_memattr(uint32_t lo, uint32_t hi);
  bool begonia_mali_mmu_lookup(uint64_t gpu_va, uint64_t *pa);
  
  void SweetMaliPublish(void);
@@ -274,7 +277,7 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
  		}
  	}
  	uint32_t affinity = (g_exp_mask & EXP_ONE_CORE) ? (g_shader_mask & (~g_shader_mask + 1u)) : g_shader_mask;
-@@ -1081,15 +1112,182 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
+@@ -1081,15 +1112,235 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
  		}
  	}
  	wr32(mali, JOB_INT_CLEAR, irqm);
@@ -305,6 +308,8 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +	uint64_t seq;
 +	uint64_t queued;        /* 966: mach absolute time of the submit (the other queue's age cap) */
 +	bool fragment;
++	begonia_mali_gate_t gate;       /* 967: may it start yet (the async scan-out guard); NULL = at once */
++	void *gctx;
 +};
 +static struct mali_qjob g_q[2][MALI_QLEN];      /* [0] compositor, [1] every other client */
 +static uint32_t g_qh[2], g_qt[2];               /* head: next job to run, tail: next free entry */
@@ -360,10 +365,38 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +		} else {
 +			qi = 1;
 +		}
-+		g_hi_run = qi == 0 ? g_hi_run + 1u : 0u;
 +		struct mali_qjob j = g_q[qi][g_qh[qi]];
++		if (j.gate != NULL) {
++			/*
++			 * 967: the async scan-out guard. The compositor's next job draws into a surface still on the panel; it
++			 * waits HERE (its own queue behind it) instead of in the compositor's submit call, so CoreAnimation keeps
++			 * encoding. Meanwhile another client's job may run. The gate answers true at once when its 20 ms cap ran out.
++			 */
++			lck_mtx_unlock(&mali_q_mtx);
++			bool go = j.gate(j.gctx, false);
++			lck_mtx_lock(&mali_q_mtx);
++			if (!go) {
++				if (qi == 0 && g_qh[1] != g_qt[1]) {
++					qi = 1;
++					j = g_q[1][g_qh[1]];
++					if (j.gate != NULL) {   /* never set for the other queue; be safe */
++						lck_mtx_unlock(&mali_q_mtx);
++						delay_for_interval(200, NSEC_PER_USEC);
++						continue;
++					}
++				} else {
++					lck_mtx_unlock(&mali_q_mtx);
++					delay_for_interval(200, NSEC_PER_USEC);
++					continue;
++				}
++			}
++		}
++		g_hi_run = qi == 0 ? g_hi_run + 1u : 0u;
 +		lck_mtx_unlock(&mali_q_mtx);
 +		(void)mali_run_job(j.jc_va, j.fragment, j.seq);    /* a failed or lost job is done as well */
++		if (j.gate != NULL) {
++			(void)j.gate(j.gctx, true);
++		}
 +		lck_mtx_lock(&mali_q_mtx);
 +		mali_mark_done_locked(j.seq);
 +		g_qh[qi] = (g_qh[qi] + 1u) % MALI_QLEN;
@@ -376,17 +409,38 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +uint64_t
 +begonia_mali_submit_prio(uint64_t jc_va, bool fragment, bool compositor)
 +{
++	return begonia_mali_submit_gated(jc_va, fragment, compositor, NULL, NULL);
++}
++
++uint64_t
++begonia_mali_submit_gated(uint64_t jc_va, bool fragment, bool compositor, begonia_mali_gate_t gate, void *gctx)
++{
 +	uint64_t seq;
 +	uint32_t qi = compositor ? 0u : 1u;
 +
 +	if (!g_ready || jc_va == 0u || g_lost) {
++		if (gate != NULL) {
++			(void)gate(gctx, true);
++		}
 +		return 0u;
++	}
++	if (gate != NULL && !compositor) {      /* only the compositor's queue looks at gates */
++		(void)gate(gctx, true);
++		gate = NULL;
 +	}
 +	lck_mtx_lock(&mali_q_mtx);
 +	if (!g_async) {
 +		seq = ++g_seq;
 +		lck_mtx_unlock(&mali_q_mtx);
++		if (gate != NULL) {     /* synchronous mode: the gate's wait (capped) right here */
++			while (!gate(gctx, false)) {
++				delay_for_interval(200, NSEC_PER_USEC);
++			}
++		}
 +		bool ok = mali_run_job(jc_va, fragment, seq);
++		if (gate != NULL) {
++			(void)gate(gctx, true);
++		}
 +		lck_mtx_lock(&mali_q_mtx);
 +		mali_mark_done_locked(seq);
 +		lck_mtx_unlock(&mali_q_mtx);
@@ -401,6 +455,8 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +	g_q[qi][g_qt[qi]].seq = seq;
 +	g_q[qi][g_qt[qi]].queued = mach_absolute_time();
 +	g_q[qi][g_qt[qi]].fragment = fragment;
++	g_q[qi][g_qt[qi]].gate = gate;
++	g_q[qi][g_qt[qi]].gctx = gctx;
 +	g_qt[qi] = (g_qt[qi] + 1u) % MALI_QLEN;
 +	lck_mtx_unlock(&mali_q_mtx);
 +	thread_wakeup((event_t)&g_qt);
@@ -413,11 +469,9 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 +	return begonia_mali_submit_prio(jc_va, fragment, false);
 +}
 +
- bool
--begonia_mali_wait(uint64_t seq, __unused uint64_t timeout_ns)
++bool
 +begonia_mali_wait(uint64_t seq, uint64_t timeout_ns)
- {
--	return seq <= g_done_seq;
++{
 +	lck_mtx_lock(&mali_q_mtx);
 +	bool ok = seq == 0u || mali_seq_done_locked(seq);
 +	lck_mtx_unlock(&mali_q_mtx);
@@ -450,9 +504,11 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
 + * process (a wallpaper pass) queued before it. Lock-free read: both values only move forward.
 + */
 +bool begonia_mali_seq_done(uint64_t seq);
-+bool
+ bool
+-begonia_mali_wait(uint64_t seq, __unused uint64_t timeout_ns)
 +begonia_mali_seq_done(uint64_t seq)
-+{
+ {
+-	return seq <= g_done_seq;
 +	if (seq == 0u || seq <= __atomic_load_n(&g_done_seq, __ATOMIC_ACQUIRE)) {
 +		return true;
 +	}
@@ -2938,11 +2994,13 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  
  	struct mali_gem_slot *boSlot(uint32_t handle);
  	void freeSlot(struct mali_gem_slot *b);
-@@ -103,6 +112,7 @@ class SweetMaliUserClient : public IOUserClient {
+@@ -102,7 +111,8 @@ class SweetMaliUserClient : public IOUserClient {
+ 	    bool readonly, uint32_t *handle);
  	IOReturn createBO(struct sweet_mali_create_bo *r);
  	IOReturn surfaceBO(struct sweet_mali_surface_bo *r);
- 	IOReturn submitJobs(struct sweet_mali_submit *r);
-+	void scanGuard(struct sweet_mali_submit *r);
+-	IOReturn submitJobs(struct sweet_mali_submit *r);
++	IOReturn submitJobs(struct sweet_mali_submit *r, void *gate);
++	void *scanGuard(struct sweet_mali_submit *r);
  	void syncSubmitSurfaces(struct sweet_mali_submit *r, uint32_t cnt, bool after, uint64_t seq, bool fragment);
  	IOReturn copyIn(uint64_t addr, void *dst, size_t len);
  
@@ -2996,10 +3054,11 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  			/* display-sized surfaces only: the compositor's framebuffers (828x1792 here) */
  			if (fragment && b->surface != NULL && !b->readonly && b->surface->width >= 600u &&
  			    b->surface->height >= 1200u) {
-@@ -452,6 +475,139 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
+@@ -452,9 +475,209 @@ void SweetMaliUserClient::syncSubmitSurfaces(struct sweet_mali_submit *r, uint32
  	}
  }
  
+-IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
 +/*
 + * begonia 966: the scan-out guard. With direct scan-out the panel reads the compositor's framebuffer IOSurface in place,
 + * and on iOS 18 CoreAnimation does not see that the surface is still in use (it ignores the +0x18 count of the state
@@ -3015,16 +3074,88 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +static uint32_t gScanGuardCapped, gScanGuardInRow;
 +static uint64_t gScanGuardWaits, gScanGuardAbs, gScanGuardLogT;
 +
-+void SweetMaliUserClient::scanGuard(struct sweet_mali_submit *r)
++static void
++scan_guard_note(uint64_t t0, uint64_t now, bool capped)
++{
++	gScanGuardWaits++;
++	gScanGuardAbs += now - t0;
++	if (capped) {
++		gScanGuardCapped++;
++		if (++gScanGuardInRow >= 8u) {
++			gScanGuard = 0;
++			IOLog("BEGONIA MALI: scan-out guard off: 8 jobs in a row waited 20 ms for a surface on the panel "
++			    "(%llu waits, %u capped)\n", gScanGuardWaits, gScanGuardCapped);
++		}
++	} else {
++		gScanGuardInRow = 0;
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(now - gScanGuardLogT, &ns);
++	if (gScanGuardLogT == 0 || ns >= 5ull * NSEC_PER_SEC) {
++		uint64_t avg = 0;
++		absolutetime_to_nanoseconds(gScanGuardAbs / (gScanGuardWaits ? gScanGuardWaits : 1), &avg);
++		IOLog("BEGONIA MALI: scan-out guard%s: %llu jobs held back (avg %llu us), %u capped at 20 ms\n",
++		    gScanGuard == 2 ? " (async)" : "", gScanGuardWaits, avg / 1000u, gScanGuardCapped);
++		gScanGuardLogT = now;
++	}
++}
++
++/*
++ * begonia 967: the async scan-out guard (begoniascanguard=2). The 966 guard waited in the compositor's submit call:
++ * CoreAnimation's render thread stood still for ~6 ms each time and could not encode the rest of its frame. Now the job
++ * is queued with this gate and the Mali queue holds it (and the compositor's jobs behind it) until its surfaces have left
++ * the panel; the render thread goes on at once. Same 20 ms cap; the swap gate still waits for the job's sequence number.
++ */
++struct bg_scan_gate {
++	SweetSurface *s[4];
++	uint32_t n;
++	bool waited;
++	uint64_t t0;            /* first asked (the job reached the head of its queue) */
++};
++
++static bool
++bg_scan_gate_fn(void *ctx, bool finish)
++{
++	struct bg_scan_gate *g = (struct bg_scan_gate *)ctx;
++	if (finish) {
++		for (uint32_t i = 0; i < g->n; i++) {
++			g->s[i]->release();
++		}
++		IOFree(g, sizeof(*g));
++		return true;
++	}
++	uint64_t now = mach_absolute_time(), lim;
++	if (g->t0 == 0) {
++		g->t0 = now;
++	}
++	bool busy = false;
++	for (uint32_t i = 0; i < g->n; i++) {
++		if (g->s[i]->scanHold > 0) {
++			busy = true;
++		}
++	}
++	nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &lim);
++	if (busy && now - g->t0 <= lim) {
++		g->waited = true;
++		return false;
++	}
++	if (g->waited) {
++		scan_guard_note(g->t0, now, busy);
++	}
++	return true;
++}
++
++void *SweetMaliUserClient::scanGuard(struct sweet_mali_submit *r)
 +{
 +	if (gScanGuard < 0) {
 +		int v = 1;
 +		(void)PE_parse_boot_argn("begoniascanguard", &v, sizeof(v));
-+		gScanGuard = v != 0;
-+		IOLog("BEGONIA MALI: scan-out guard %s (begoniascanguard)\n", gScanGuard ? "on" : "off");
++		gScanGuard = v <= 0 ? 0 : (v >= 2 ? 2 : 1);
++		IOLog("BEGONIA MALI: scan-out guard %s (begoniascanguard)\n", gScanGuard == 0 ? "off" :
++		    (gScanGuard == 2 ? "on, async (the job waits in the GPU queue)" : "on (the submit waits)"));
 +	}
 +	if (!gScanGuard) {
-+		return;
++		return NULL;
 +	}
 +	uint32_t cnt = r->bo_handle_count < MALI_SUBMIT_HANDLES ? r->bo_handle_count : MALI_SUBMIT_HANDLES;
 +	SweetSurface *held[4];
@@ -3046,7 +3177,18 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +		IOLockUnlock(gMaliClientLock);
 +	}
 +	if (nh == 0u) {
-+		return;
++		return NULL;
++	}
++	if (gScanGuard == 2) {
++		struct bg_scan_gate *g = (struct bg_scan_gate *)IOMalloc(sizeof(*g));
++		if (g != NULL) {
++			bzero(g, sizeof(*g));
++			for (uint32_t i = 0; i < nh; i++) {
++				g->s[i] = held[i];      /* keeps the references taken above */
++			}
++			g->n = nh;
++			return g;
++		}
 +	}
 +	uint64_t t0 = mach_absolute_time(), lim;
 +	nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &lim);
@@ -3071,27 +3213,8 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	for (uint32_t i = 0; i < nh; i++) {
 +		held[i]->release();
 +	}
-+	gScanGuardWaits++;
-+	gScanGuardAbs += now - t0;
-+	if (capped) {
-+		gScanGuardCapped++;
-+		if (++gScanGuardInRow >= 8u) {
-+			gScanGuard = 0;
-+			IOLog("BEGONIA MALI: scan-out guard off: 8 jobs in a row waited 20 ms for a surface on the panel "
-+			    "(%llu waits, %u capped)\n", gScanGuardWaits, gScanGuardCapped);
-+		}
-+	} else {
-+		gScanGuardInRow = 0;
-+	}
-+	uint64_t ns = 0;
-+	absolutetime_to_nanoseconds(now - gScanGuardLogT, &ns);
-+	if (gScanGuardLogT == 0 || ns >= 5ull * NSEC_PER_SEC) {
-+		uint64_t avg = 0;
-+		absolutetime_to_nanoseconds(gScanGuardAbs / (gScanGuardWaits ? gScanGuardWaits : 1), &avg);
-+		IOLog("BEGONIA MALI: scan-out guard: %llu jobs held back (avg %llu us), %u capped at 20 ms\n",
-+		    gScanGuardWaits, avg / 1000u, gScanGuardCapped);
-+		gScanGuardLogT = now;
-+	}
++	scan_guard_note(t0, now, capped);
++	return NULL;
 +}
 +
 +/*
@@ -3133,15 +3256,22 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +	}
 +}
 +
- IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
++IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r, void *gate)
  {
  	if (r->jc == 0u) {
-@@ -467,21 +623,40 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
++		if (gate != NULL) {
++			(void)bg_scan_gate_fn(gate, true);
++		}
+ 		r->jc = begonia_mali_last_seq();
+ 		return kIOReturnSuccess;
+ 	}
+@@ -467,21 +690,41 @@ IOReturn SweetMaliUserClient::submitJobs(struct sweet_mali_submit *r)
  	syncSubmitSurfaces(r, cnt, false, 0u, fragment);
  	__asm__ volatile ("dsb sy" ::: "memory");     /* write-combined descriptor/vertex writes drained before the job */
  	uint64_t t1 = mach_absolute_time();
 -	uint64_t seq = begonia_mali_submit(r->jc, fragment);
-+	uint64_t seq = begonia_mali_submit_prio(r->jc, fragment, fCompositor);
++	/* 967: with the async scan-out guard the queue owns the gate (frees it, also when the submit fails) */
++	uint64_t seq = begonia_mali_submit_gated(r->jc, fragment, fCompositor, gate != NULL ? bg_scan_gate_fn : NULL, gate);
  	if (seq == 0u) {
  		return kIOReturnError;
  	}
@@ -3179,13 +3309,14 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	union {
  		struct sweet_mali_gem_close close;
  		struct sweet_mali_submit submit;
-@@ -531,7 +706,29 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+@@ -531,7 +774,30 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  		return ret;
  	}
  
++	void *gate = NULL;      /* 967: the async scan-out guard's gate for this job (submitJobs hands it to the queue) */
 +	if (selector == SWEET_MALI_SEL_SUBMIT && fCompositor && req.submit.jc != 0u &&
 +	    (req.submit.requirements & SWEET_MALI_JD_REQ_FS) != 0u) {
-+		scanGuard(&req.submit);         /* 966: not into a surface on the panel (outside the client lock) */
++		gate = scanGuard(&req.submit);  /* 966: not into a surface on the panel (outside the client lock); 967: async */
 +	}
 +	if (selector == SWEET_MALI_SEL_GEM_CLOSE) {      /* 950: a queued job may still use the BO: wait for it first */
 +		uint64_t ls = 0;
@@ -3209,7 +3340,17 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	switch (selector) {
  	case SWEET_MALI_SEL_GET_PARAM:
  		if (!begonia_mali_param(req.param.param, &req.param.value)) {
-@@ -600,6 +797,10 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+@@ -558,7 +824,8 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+ 		break;
+ 	}
+ 	case SWEET_MALI_SEL_SUBMIT:
+-		ret = submitJobs(&req.submit);
++		ret = submitJobs(&req.submit, gate);
++		gate = NULL;
+ 		break;
+ 	case SWEET_MALI_SEL_SURFACE_BO:
+ 		ret = surfaceBO(&req.sbo);
+@@ -600,7 +867,14 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  		ret = kIOReturnUnsupported;
  		break;
  	}
@@ -3218,9 +3359,13 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +		mali_submit_stat(tl0, tl1, st);         /* under the client lock: the counters need no lock of their own */
 +	}
  	IOLockUnlock(gMaliClientLock);
++	if (gate != NULL) {     /* not handed to the queue */
++		(void)bg_scan_gate_fn(gate, true);
++	}
  
  	if (args->structureOutput != NULL && args->structureOutputSize >= sz) {
-@@ -608,4 +809,231 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
+ 		memcpy(args->structureOutput, &req, sz);
+@@ -608,4 +882,231 @@ IOReturn SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethod
  	}
  	return ret;
  }
