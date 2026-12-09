@@ -324,7 +324,7 @@ index d452c3a..3472760 100644
        bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
  
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
-index 943d9ac..d5a0f24 100644
+index 943d9ac..3937144 100644
 --- a/inject/bgmtl_inject.m
 +++ b/inject/bgmtl_inject.m
 @@ -24,6 +24,7 @@
@@ -335,7 +335,45 @@ index 943d9ac..d5a0f24 100644
  #include <execinfo.h>
  #include <fcntl.h>
  #include <pthread.h>
-@@ -290,10 +291,30 @@ install_diag(void)
+@@ -73,6 +74,37 @@ exists(const char *p)
+    return stat(p, &st) == 0;
+ }
+ 
++// 967: CoreAnimation environment from the boot-args, so a one-shot iOS request can A/B it without writing the iOS
++// root: "bgbb=CA_FORCE_DOUBLE_BUFFERING=1,-CA_FORCE_TRIPLE_BUFFERING" sets the first and unsets the second.
++static void
++bb_bootarg_env(void)
++{
++   char args[1024] = "";
++   size_t len = sizeof args - 1;
++   if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return;
++   args[sizeof args - 1] = 0;
++   const char *p = args;
++   while ((p = strstr(p, "bgbb=")) != NULL) {
++      if (p != args && p[-1] != ' ') { p += 5; continue; }
++      p += 5;
++      char val[512];
++      size_t n = strcspn(p, " ");
++      if (n >= sizeof val) n = sizeof val - 1;
++      memcpy(val, p, n);
++      val[n] = 0;
++      char *save = NULL;
++      for (char *it = strtok_r(val, ",", &save); it; it = strtok_r(NULL, ",", &save)) {
++         if (it[0] == '-') { unsetenv(it + 1); ilog("backboardd: bgbb unset %s", it + 1); continue; }
++         char *eq = strchr(it, '=');
++         if (!eq || eq == it) continue;
++         *eq = 0;
++         setenv(it, eq + 1, 1);
++         ilog("backboardd: bgbb %s=%s", it, eq + 1);
++      }
++      break;
++   }
++}
++
+ // The boot the state was written in (kern.bootsessionuuid; kern.boottime moves when the RTC is set, bgl-launch found): a launch that
+ // never reached "alive" in an EARLIER boot was ended by the reboot (or by RunningBoard suspending the extension, which stops the
+ // watchdog's clock), not by a crash, and does not count.
+@@ -290,10 +322,30 @@ install_diag(void)
     method_setImplementation(m, (IMP)bgmtl_dnrs);
  }
  
@@ -366,6 +404,23 @@ index 943d9ac..d5a0f24 100644
     if (exists(F_BB_OFF)) { ilog("backboardd: %s present, stock", F_BB_OFF); return; }
     int crashtest = 0;
     FILE *a = fopen(F_BB_ARM, "r");
+@@ -324,10 +376,14 @@ bb_init(void)
+       setenv("BGMTL_SYNC", "1", 1);
+       ilog("backboardd: BGMTL_SYNC=1 (synchronous commits)");
+    }
+-   if (exists("/private/var/tmp/bgmtl-bb.triple")) {   // three framebuffers: with sweetfb_swapdepth=2 CoreAnimation draws N+1 while N
+-      setenv("CA_FORCE_TRIPLE_BUFFERING", "1", 1);     // is queued and N-1 is on the panel; with two buffers N+1 lands in the scanned one
++   // 967: three framebuffers by default. With direct scan-out and SwapWait depth 2 CoreAnimation draws N+1 while N is
++   // queued and N-1 is on the panel; with two buffers N+1 lands in the scanned one and the kernel's scan-out guard has
++   // to hold the GPU job until the latch (966: ~60 % of the frames held ~6 ms: the stutter). bgmtl-bb.double: two.
++   if (!exists("/private/var/tmp/bgmtl-bb.double")) {
++      setenv("CA_FORCE_TRIPLE_BUFFERING", "1", 1);
+       ilog("backboardd: CA_FORCE_TRIPLE_BUFFERING=1");
+    }
++   bb_bootarg_env();
+    if (exists("/private/var/tmp/bgmtl-bb.full")) {     // experiment: full redraws (the first live run showed stale regions)
+       setenv("CA_DISABLE_DIRTY_REGIONS", "1", 1);
+       ilog("backboardd: CA_DISABLE_DIRTY_REGIONS=1");
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
 index d36d906..75164b7 100644
 --- a/plugin/chlorophyll_plugin.m
