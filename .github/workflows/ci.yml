@@ -107,12 +107,32 @@ jobs:
 
       - name: Install build dependencies and select Xcode 16
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          need=""
-          for p in jq gum cmake ninja ccache; do command -v "$p" >/dev/null 2>&1 || need="$need $p"; done
-          [ -x "$(brew --prefix)/bin/bash" ] || need="$need bash"
-          echo "Installing missing tools:$need"
-          [ -z "$need" ] || brew install $need
+          if [ "$(uname -m)" = "arm64" ]; then
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            need=""
+            for p in jq gum cmake ninja ccache; do command -v "$p" >/dev/null 2>&1 || need="$need $p"; done
+            [ -x "$(brew --prefix)/bin/bash" ] || need="$need bash"
+            echo "Installing missing arm64 tools:$need"
+            [ -z "$need" ] || brew install $need
+          else
+            echo "x86_64 runner: skipping Homebrew source builds"
+            if ! command -v gum >/dev/null 2>&1; then
+              sudo tee /usr/local/bin/gum >/dev/null <<'GUM'
+          #!/bin/sh
+          case "$1" in
+            spin)
+              shift
+              while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+              [ "$1" = "--" ] && shift
+              exec "$@"
+              ;;
+            *) echo "$*" ;;
+          esac
+          GUM
+              sudo chmod +x /usr/local/bin/gum
+            fi
+            command -v ccache >/dev/null 2>&1 || echo "CCACHE=" >> "$GITHUB_ENV"
+          fi
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           XC=$(ls -d /Applications/Xcode_16.2*.app 2>/dev/null | sort -V | tail -1 || true)
