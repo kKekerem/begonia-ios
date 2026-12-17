@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,1553 @@
+@@ -0,0 +1,1654 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -1243,11 +1243,11 @@ new file mode 100644
 +	/* PDA raw stream: 12-byte header (le32(psize + 12), 8 zero bytes) + body */
 +	uint8_t pda_hdr[12];
 +	bzero(pda_hdr, sizeof(pda_hdr));
-+	uint32_t total = psize + 12u;
-+	pda_hdr[0] = (uint8_t)(total & 0xffu);
-+	pda_hdr[1] = (uint8_t)((total >> 8) & 0xffu);
-+	pda_hdr[2] = (uint8_t)((total >> 16) & 0xffu);
-+	pda_hdr[3] = (uint8_t)((total >> 24) & 0xffu);
++	uint32_t pda_total = psize + 12u;
++	pda_hdr[0] = (uint8_t)(pda_total & 0xffu);
++	pda_hdr[1] = (uint8_t)((pda_total >> 8) & 0xffu);
++	pda_hdr[2] = (uint8_t)((pda_total >> 16) & 0xffu);
++	pda_hdr[3] = (uint8_t)((pda_total >> 24) & 0xffu);
 +
 +	lck_mtx_lock(&cs_io_lock);
 +	bool ok = btif_tx_raw(pda_hdr, sizeof(pda_hdr)) && btif_tx_raw(body, psize);
@@ -1468,16 +1468,30 @@ new file mode 100644
 +/* Phase 4: MT6785 CONNAC Wi-Fi WFSYS bring-up + WPDMA + FWDL         */
 +/* ------------------------------------------------------------------ */
 +
-+struct connac_tailer {
-+	uint32_t addr;
++struct connac_tailer_common {
 +	uint8_t  chip_info;
-+	uint8_t  feature_set;
 +	uint8_t  eco_code;
++	uint8_t  region_num;
++	uint8_t  format_ver;
++	uint8_t  format_flag;
++	uint8_t  reserved[2];
 +	uint8_t  ram_version[10];
 +	uint8_t  ram_built_date[15];
-+	uint32_t len;
++	uint32_t crc;
 +} __attribute__((packed));
-+_Static_assert(sizeof(struct connac_tailer) == 40, "connac_tailer is 40 bytes");
++_Static_assert(sizeof(struct connac_tailer_common) == 36, "connac_tailer_common is 36 bytes");
++
++struct connac_tailer_region {
++	uint32_t crc;
++	uint32_t real_size;
++	uint32_t block_size;
++	uint8_t  reserved1[4];
++	uint32_t addr;
++	uint32_t len;
++	uint8_t  feature_set;
++	uint8_t  reserved2[15];
++} __attribute__((packed));
++_Static_assert(sizeof(struct connac_tailer_region) == 40, "connac_tailer_region is 40 bytes");
 +
 +struct wpdma_txd {
 +	uint32_t sdptr0;
@@ -1487,6 +1501,82 @@ new file mode 100644
 +	uint16_t sdptr1_ext;
 +} __attribute__((packed));
 +_Static_assert(sizeof(struct wpdma_txd) == 16, "wpdma_txd is 16 bytes");
++
++static bool
++wpdma_send_init(struct wpdma_txd *tx3, struct wpdma_txd *rx1, uint64_t dma_pa,
++    vm_offset_t dma_kva, uint32_t *tx_idx, uint32_t *rx_idx, uint8_t *seq,
++    uint8_t cid, const void *payload, size_t plen, bool wait_rx, uint8_t *rx_hdr_out)
++{
++	uint8_t *tx_pkt = (uint8_t *)(dma_kva + 0x1000u);
++	uint8_t *rx_buf = (uint8_t *)(dma_kva + 0x3000u);
++	size_t pkt_total = 40u + plen;
++	if (pkt_total > 0x1800u) {
++		return false;
++	}
++	bzero(tx_pkt, 40u);
++	/* 32-byte INIT_HIF_TX_HEADER_PENDING_FOR_HW_32BYTES */
++	tx_pkt[0] = (uint8_t)(pkt_total & 0xffu);
++	tx_pkt[1] = (uint8_t)((pkt_total >> 8) & 0xffu);
++	if (cid == 0u) {
++		tx_pkt[2] = 0x00u; tx_pkt[3] = 0xF8u; /* INIT_CMD_PDA_PQ_ID = 0xF800 */
++		tx_pkt[5] = 0xA0u;                     /* INIT_CMD_PDA_PACKET_TYPE_ID */
++		tx_pkt[7] = 0x03u;                     /* INIT_PKT_FT_PDA_FWDL */
++	} else {
++		tx_pkt[2] = 0x00u; tx_pkt[3] = 0x80u; /* INIT_CMD_PQ_ID = 0x8000 */
++		tx_pkt[5] = 0xA0u;                     /* INIT_CMD_PACKET_TYPE_ID */
++		tx_pkt[7] = 0x02u;                     /* INIT_PKT_FT_CMD */
++	}
++	/* 8-byte INIT_HIF_TX_HEADER at +32 */
++	uint16_t sub_len = (uint16_t)(pkt_total - 32u);
++	tx_pkt[32] = (uint8_t)(sub_len & 0xffu);
++	tx_pkt[33] = (uint8_t)((sub_len >> 8) & 0xffu);
++	tx_pkt[36] = cid;
++	tx_pkt[37] = 0xA0u;
++	tx_pkt[39] = (*seq)++;
++	if (plen > 0 && payload != NULL) {
++		memcpy(tx_pkt + 40u, payload, plen);
++	}
++
++	uint32_t ti = *tx_idx;
++	uint64_t tx_pa = dma_pa + 0x1000u;
++	tx3[ti].sdptr0 = (uint32_t)(tx_pa & 0xFFFFFFFFu);
++	tx3[ti].word1  = ((uint32_t)pkt_total << 16) | (1u << 30); /* LastSec0=1, DDONE=0 */
++	tx3[ti].sdptr1 = 0u;
++	tx3[ti].sdptr0_ext = (uint16_t)((tx_pa >> 32) & 0xfu);
++	tx3[ti].sdptr1_ext = 0u;
++	cs_dcache_clean(dma_kva, PAGE_SIZE * 2u);
++
++	uint32_t next_ti = (ti + 1u) & 3u;
++	*tx_idx = next_ti;
++	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x8u, next_ti);
++
++	bool tx_done = false, rx_done = !wait_rx;
++	uint32_t ri = *rx_idx;
++	for (unsigned i = 0; i < 400u; i++) {
++		cs_dcache_inval(dma_kva, 0x400u);
++		if (tx3[ti].word1 & (1u << 31)) {
++			tx_done = true;
++		}
++		if (wait_rx && (rx1[ri].word1 & (1u << 31))) {
++			rx_done = true;
++		}
++		if (tx_done && rx_done) {
++			break;
++		}
++		cs_sleep_ms(2);
++	}
++	if (wait_rx && rx_done) {
++		cs_dcache_inval(dma_kva + 0x3000u, 2048u);
++		if (rx_hdr_out != NULL) {
++			memcpy(rx_hdr_out, rx_buf, 16u);
++		}
++		rx1[ri].word1 = (2048u << 16); /* re-arm DDONE=0 */
++		cs_dcache_clean(dma_kva + 0x100u, 64u);
++		wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x8u, ri);
++		*rx_idx = (ri + 1u) & 3u;
++	}
++	return tx_done && rx_done;
++}
 +
 +static void
 +consys_wifi_bringup(void)
@@ -1508,7 +1598,7 @@ new file mode 100644
 +		return;
 +	}
 +
-+	/* 2. Load WIFI_RAM_CODE_soc1_0_2a_1.bin EMI sections into CONNSYS EMI */
++	/* 2. Read WIFI_RAM_CODE_soc1_0_2a_1.bin and parse gen4m v2 tailer */
 +	uint8_t *fw = NULL;
 +	size_t fw_len = 0;
 +	if (!cs_fw_read("WIFI_RAM_CODE_soc1_0_2a_1.bin", &fw, &fw_len) || fw_len < 128u) {
@@ -1516,76 +1606,60 @@ new file mode 100644
 +		return;
 +	}
 +
-+	/* Last 2 * sizeof(connac_tailer) = 80 bytes hold the 2 N9 section descriptors */
-+	const struct connac_tailer *t = (const struct connac_tailer *)(fw + fw_len - 2u * sizeof(*t));
-+	size_t off = 0;
-+	unsigned copied = 0;
-+	for (unsigned s = 0; s < 2u; s++) {
-+		uint32_t addr = t[s].addr;
-+		uint32_t slen = t[s].len;
-+		uint8_t feat = t[s].feature_set;
-+		printf("BEGONIA WIFI: N9 sec[%u] addr=%#x len=%#x feat=%#x\n", s, addr, slen, feat);
-+		if (off + slen <= fw_len && (addr & 0xFF000000u) == 0xF0000000u) {
-+			uint32_t emi_off = addr & 0x00FFFFFFu;
-+			if ((size_t)emi_off + slen <= CONSYS_EMI_SIZE) {
-+				memcpy((void *)(cs.emi_kva + emi_off), fw + off, slen);
-+				cs_dcache_clean(cs.emi_kva + emi_off, slen);
-+				copied++;
-+			}
-+		}
-+		off += slen;
-+	}
-+	cs_fw_free(fw, fw_len);
-+	printf("BEGONIA WIFI: copied %u/2 N9 EMI sections\n", copied);
-+	if (copied == 0) {
++	const struct connac_tailer_common *tc =
++	    (const struct connac_tailer_common *)(fw + fw_len - sizeof(*tc));
++	unsigned nreg = tc->region_num;
++	if (nreg == 0u || nreg > 16u ||
++	    sizeof(*tc) + (size_t)nreg * sizeof(struct connac_tailer_region) > fw_len) {
++		printf("BEGONIA WIFI: invalid tailer nreg=%u ver=%u fw_len=%zu\n",
++		    nreg, tc->format_ver, fw_len);
++		cs_fw_free(fw, fw_len);
 +		return;
 +	}
++	const struct connac_tailer_region *tr =
++	    (const struct connac_tailer_region *)(fw + fw_len - sizeof(*tc) - (size_t)nreg * sizeof(*tr));
 +
-+	/* 3. Set up minimal WPDMA TX Ring 3 (FWDL) + RX Ring 1 (EVT) and send INIT_CMD_ID_WIFI_START */
++	/* 3. Set up WPDMA TX Ring 3 (FWDL) + RX Ring 1 (EVT) */
 +	vm_offset_t dma_kva = 0;
 +	if (kmem_alloc_contig(kernel_map, &dma_kva, PAGE_SIZE * 2u, PAGE_MASK, 0, 0,
 +	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		printf("BEGONIA WIFI: WPDMA ring alloc failed\n");
++		cs_fw_free(fw, fw_len);
 +		return;
 +	}
 +	uint64_t dma_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)dma_kva));
 +
-+	/* Layout inside 32 KiB DMA page: TX3 ring @0 (4*16B), RX1 ring @0x100 (4*16B),
-+	 * TX pkt @0x200 (64B), RX buf @0x400 (2048B) */
++	/* Layout inside 32 KiB DMA buffer: TX3 @0, RX1 @0x100, TX pkt @0x1000 (6K), RX buf @0x3000 (2K) */
 +	struct wpdma_txd *tx3 = (struct wpdma_txd *)(dma_kva + 0x000u);
 +	struct wpdma_txd *rx1 = (struct wpdma_txd *)(dma_kva + 0x100u);
-+	uint8_t *tx_pkt = (uint8_t *)(dma_kva + 0x200u);
-+	uint8_t *rx_buf = (uint8_t *)(dma_kva + 0x400u);
 +
-+	/* Disable WPDMA and reset ring pointers */
 +	wr32(cs.pdma, WPDMA_INT_MSK, 0u);
 +	rmw32(cs.pdma, WPDMA_GLO_CFG, (1u << 0) | (1u << 2), 0u);
 +	delay(200);
 +	wr32(cs.pdma, WPDMA_RST_PTR, 0xFFFFFFFFu);
 +
-+	/* Arm RX Ring 1 descriptor 0 */
-+	uint64_t rx_buf_pa = dma_pa + 0x400u;
-+	rx1[0].sdptr0 = (uint32_t)(rx_buf_pa & 0xFFFFFFFFu);
-+	rx1[0].word1  = (2048u << 16);  /* SDLen0 = 2048, DDONE = 0 */
-+	rx1[0].sdptr1 = 0u;
-+	rx1[0].sdptr0_ext = (uint16_t)((rx_buf_pa >> 32) & 0xfu);
-+	rx1[0].sdptr1_ext = 0u;
++	uint64_t rx_buf_pa = dma_pa + 0x3000u;
++	for (unsigned k = 0; k < 4u; k++) {
++		rx1[k].sdptr0 = (uint32_t)(rx_buf_pa & 0xFFFFFFFFu);
++		rx1[k].word1  = (2048u << 16); /* SDLen0=2048, DDONE=0 */
++		rx1[k].sdptr1 = 0u;
++		rx1[k].sdptr0_ext = (uint16_t)((rx_buf_pa >> 32) & 0xfu);
++		rx1[k].sdptr1_ext = 0u;
++	}
++	cs_dcache_clean(dma_kva, PAGE_SIZE * 2u);
 +
-+	/* Program TX Ring 3 (FWDL) and RX Ring 1 (EVT) registers */
 +	uint64_t tx3_pa = dma_pa + 0x000u;
 +	uint64_t rx1_pa = dma_pa + 0x100u;
 +	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x0u, (uint32_t)(tx3_pa & 0xFFFFFFFFu));
 +	wr32(cs.pdma, WPDMA_TX_RING0_EXT + 3u * 4u, (uint32_t)((tx3_pa >> 32) & 0xfu));
-+	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x4u, 4u); /* max cnt */
-+	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x8u, 0u); /* cidx */
++	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x4u, 4u);
++	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x8u, 0u);
 +
 +	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x0u, (uint32_t)(rx1_pa & 0xFFFFFFFFu));
 +	wr32(cs.pdma, WPDMA_RX_RING0_EXT + 1u * 4u, (uint32_t)((rx1_pa >> 32) & 0xfu));
-+	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x4u, 4u); /* max cnt */
-+	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x8u, 1u); /* cidx = 1 (desc 0 armed) */
++	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x4u, 4u);
++	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x8u, 3u); /* slots 0..2 armed */
 +
-+	/* Enable WPDMA (tx_dma_en, rx_dma_en, bt_size=3, tx_wb_ddone, multi_dma_en=2,
-+	 * fifo_little_endian, pdma_addr_ext_en=1, clk_gate_dis=1) */
 +	uint32_t glo = rd32(cs.pdma, WPDMA_GLO_CFG);
 +	glo |= (1u << 0) | (1u << 2) | (3u << 4) | (1u << 6) | (2u << 10) |
 +	       (1u << 12) | (1u << 26) | (1u << 30);
@@ -1593,49 +1667,76 @@ new file mode 100644
 +	wr32(cs.pdma, WPDMA_PAUSE_TX_Q, 0u);
 +	rmw32(cs.pdma, CONN_SLPPROT_CTRL, 0u, (1u << 4));
 +
-+	/* Build INIT_CMD_ID_WIFI_START (32B HIF header + 8B payload = 40B) */
-+	bzero(tx_pkt, 64u);
-+	tx_pkt[0] = 40u;          /* u2TxByteCount LSB */
-+	tx_pkt[1] = 0u;
-+	tx_pkt[2] = 0x00u;        /* u2PQ_ID = 0x8000 (Port 1, Queue 0) */
-+	tx_pkt[3] = 0x80u;
-+	tx_pkt[4] = 0x02u;        /* INIT_CMD_ID_WIFI_START */
-+	tx_pkt[5] = 0xA0u;        /* INIT_CMD_PACKET_TYPE_ID */
-+	tx_pkt[6] = 0x00u;
-+	tx_pkt[7] = 0x01u;        /* ucSeqNum */
-+	/* u4Override @ 32..35 = 0, u4Address @ 36..39 = 0 */
-+
-+	uint64_t tx_pkt_pa = dma_pa + 0x200u;
-+	tx3[0].sdptr0 = (uint32_t)(tx_pkt_pa & 0xFFFFFFFFu);
-+	tx3[0].word1  = (40u << 16) | (1u << 30); /* SDLen0=40, LastSec0=1, DDONE=0 */
-+	tx3[0].sdptr1 = 0u;
-+	tx3[0].sdptr0_ext = (uint16_t)((tx_pkt_pa >> 32) & 0xfu);
-+	tx3[0].sdptr1_ext = 0u;
-+	cs_dcache_clean(dma_kva, PAGE_SIZE * 2u);
-+
-+	/* Kick TX Ring 3 cidx -> 1 */
-+	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x8u, 1u);
-+
-+	bool tx_done = false, rx_done = false;
-+	for (unsigned i = 0; i < 500u; i++) {
-+		cs_dcache_inval(dma_kva, PAGE_SIZE * 2u);
-+		if (tx3[0].word1 & (1u << 31)) {
-+			tx_done = true;
-+		}
-+		if (rx1[0].word1 & (1u << 31)) {
-+			rx_done = true;
++	/* 4. Copy EMI regions directly + WPDMA-download SRAM regions */
++	uint32_t tx_idx = 0u, rx_idx = 0u;
++	uint8_t seq = 1u;
++	size_t off = 0;
++	unsigned copied_emi = 0, dl_dma = 0;
++	for (unsigned s = 0; s < nreg; s++) {
++		uint32_t addr = tr[s].addr;
++		uint32_t slen = tr[s].len;
++		uint8_t feat = tr[s].feature_set;
++		printf("BEGONIA WIFI: N9 reg[%u/%u] addr=%#x len=%#x feat=%#x off=%#zx\n",
++		    s, nreg, addr, slen, feat, off);
++		if (off + slen > fw_len) {
 +			break;
 +		}
-+		cs_sleep_ms(2);
++		if ((feat & 0x80u) || (addr & 0xFF000000u) == 0xF0000000u) {
++			uint32_t emi_off = addr & 0x00FFFFFFu;
++			if ((size_t)emi_off + slen <= CONSYS_EMI_SIZE) {
++				memcpy((void *)(cs.emi_kva + emi_off), fw + off, slen);
++				cs_dcache_clean(cs.emi_kva + emi_off, slen);
++				copied_emi++;
++			}
++		} else if (!(feat & 0x40u)) {
++			uint32_t dmode = (1u << 31); /* DOWNLOAD_CONFIG_ACK_OPTION */
++			if (feat & 0x01u) {
++				dmode |= (1u << 3) | (feat & 0x06u) | 0x01u;
++				if (feat & 0x10u) {
++					dmode |= (1u << 6);
++				}
++			}
++			uint32_t dl_cfg[3] = { addr, slen, dmode };
++			uint8_t ack[16] = { 0 };
++			bool ok = wpdma_send_init(tx3, rx1, dma_pa, dma_kva, &tx_idx, &rx_idx, &seq,
++			    0x01u, dl_cfg, sizeof(dl_cfg), true, ack);
++			printf("BEGONIA WIFI: DL_CFG reg[%u] ok=%d ack=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    s, ok ? 1 : 0, ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
++			if (ok) {
++				size_t sent = 0;
++				while (sent < slen && ok) {
++					size_t chunk = slen - sent;
++					if (chunk > 4096u) {
++						chunk = 4096u;
++					}
++					ok = wpdma_send_init(tx3, rx1, dma_pa, dma_kva, &tx_idx, &rx_idx, &seq,
++					    0x00u, fw + off + sent, chunk, false, NULL);
++					sent += chunk;
++				}
++				if (ok) {
++					dl_dma++;
++				}
++			}
++		}
++		off += slen;
 +	}
++	cs_fw_free(fw, fw_len);
++	printf("BEGONIA WIFI: FWDL done (emi=%u dma=%u / nreg=%u)\n", copied_emi, dl_dma, nreg);
++
++	/* 5. Send INIT_CMD_ID_WIFI_START (cid=0x02, payload={override=0, addr=0}) */
++	uint32_t start_cfg[2] = { 0u, 0u };
++	uint8_t start_ack[16] = { 0 };
++	bool start_ok = wpdma_send_init(tx3, rx1, dma_pa, dma_kva, &tx_idx, &rx_idx, &seq,
++	    0x02u, start_cfg, sizeof(start_cfg), true, start_ack);
 +	uint32_t int_sta = rd32(cs.pdma, WPDMA_INT_STA);
 +	uint32_t tx_didx = rd32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0xCu);
 +	uint32_t rx_didx = rd32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0xCu);
-+	printf("BEGONIA WIFI: WIFI_START tx_done=%d (didx=%u) rx_done=%d (didx=%u) INT_STA=%#x rx[0..7]=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-+	    tx_done ? 1 : 0, tx_didx, rx_done ? 1 : 0, rx_didx, int_sta,
-+	    rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3], rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]);
++	printf("BEGONIA WIFI: WIFI_START ok=%d tx_didx=%u rx_didx=%u INT_STA=%#x ack=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    start_ok ? 1 : 0, tx_didx, rx_didx, int_sta,
++	    start_ack[0], start_ack[1], start_ack[2], start_ack[3],
++	    start_ack[4], start_ack[5], start_ack[6], start_ack[7]);
 +
-+	if (tx_done && rx_done) {
++	if (start_ok) {
 +		cs.wifi_up = true;
 +	}
 +}
