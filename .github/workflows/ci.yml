@@ -107,7 +107,12 @@ jobs:
 
       - name: Install build dependencies and select Xcode 16
         run: |
-          brew install jq gum bash cmake ninja ccache
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          need=""
+          for p in jq gum cmake ninja ccache; do command -v "$p" >/dev/null 2>&1 || need="$need $p"; done
+          [ -x "$(brew --prefix)/bin/bash" ] || need="$need bash"
+          echo "Installing missing tools:$need"
+          [ -z "$need" ] || brew install $need
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           XC=$(ls -d /Applications/Xcode_16.2*.app 2>/dev/null | sort -V | tail -1 || true)
