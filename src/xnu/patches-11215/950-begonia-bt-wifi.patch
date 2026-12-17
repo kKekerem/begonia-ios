@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,1654 @@
+@@ -0,0 +1,1664 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -1050,28 +1050,38 @@ new file mode 100644
 +static bool
 +consys_power_on(void)
 +{
-+	/* 1. Allocate 4 MiB physically contiguous, 64 KiB aligned EMI region */
++	/* 1. Allocate 4 MiB physically contiguous, TRUE 64 KiB aligned EMI region.
++	 * Note: kmem_alloc_contig alignment mask on 16 KiB pages does not guarantee 64 KiB PA alignment,
++	 * so allocate +64 KiB and round PA up to a 64 KiB boundary so EMI MPU granules NEVER overlap
++	 * any adjacent XNU/Mali page! */
 +	if (cs.emi_kva == 0) {
-+		kern_return_t kr = kmem_alloc_contig(kernel_map, &cs.emi_kva, CONSYS_EMI_SIZE,
-+		    0xffffu, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
-+		if (kr != KERN_SUCCESS || cs.emi_kva == 0) {
++		vm_offset_t raw_kva = 0;
++		kern_return_t kr = kmem_alloc_contig(kernel_map, &raw_kva, CONSYS_EMI_SIZE + 0x10000u,
++		    0, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || raw_kva == 0) {
 +			printf("BEGONIA BT: failed to allocate 4 MiB CONNSYS EMI (%d)\n", kr);
 +			return false;
 +		}
-+		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)cs.emi_kva);
-+		cs.emi_pa = ptoa_64(pn);
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)raw_kva);
++		uint64_t raw_pa = ptoa_64(pn);
++		uint64_t aligned_pa = (raw_pa + 0xffffull) & ~0xffffull;
++		uint64_t pad = aligned_pa - raw_pa;
++		cs.emi_kva = raw_kva + (vm_offset_t)pad;
++		cs.emi_pa  = aligned_pa;
 +		cs_dcache_clean(cs.emi_kva, CONSYS_EMI_SIZE);
-+		printf("BEGONIA BT: EMI buffer pa=%#llx size=%#x\n",
-+		    (unsigned long long)cs.emi_pa, CONSYS_EMI_SIZE);
++		printf("BEGONIA BT: EMI buffer pa=%#llx (raw=%#llx) size=%#x\n",
++		    (unsigned long long)cs.emi_pa, (unsigned long long)raw_pa, CONSYS_EMI_SIZE);
 +	}
 +
-+	/* 2. Configure EMI MPU region 27 (AP D0 + CONN D2 = NO_PROTECTION, others FORBIDDEN) */
++	/* 2. Configure EMI MPU region 27 with NO_PROTECTION (0) for all domains (no lock bit):
++	 * grants CONNSYS (D2) + AP (D0) full R/W access without ever blocking Mali GPU (D4/D6)
++	 * or display DMA on adjacent granules. */
 +	uint32_t mpu_start = (uint32_t)(cs.emi_pa >> 16) | (CONSYS_MPU_REGION << 24);
 +	uint32_t mpu_end1  = (uint32_t)((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) | (1u << 24);
 +	uint32_t mpu_end0  = (uint32_t)((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) | (0u << 24);
-+	int64_t r1 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end1, 0x00B6DB6Du, 0);
-+	int64_t r0 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end0, 0x80B6DA28u, 0);
-+	printf("BEGONIA BT: EMI MPU region %u SMC -> %lld / %lld\n", CONSYS_MPU_REGION,
++	int64_t r1 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end1, 0x00000000u, 0);
++	int64_t r0 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end0, 0x00000000u, 0);
++	printf("BEGONIA BT: EMI MPU region %u (open) SMC -> %lld / %lld\n", CONSYS_MPU_REGION,
 +	    (long long)r1, (long long)r0);
 +
 +	/* 3. Program CONNSYS EMI and PERISYS remap registers */
