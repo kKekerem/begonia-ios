@@ -219,11 +219,20 @@ $CC -o "$OUT/probes/bgmtl_render_probe" "$WORK/bgmtl_os.o" "$WORK/bgmtl_render_p
   -framework Foundation -framework Metal -framework IOSurface -Wl,-rpath,/usr/local/lib/bgmtl
 xcrun strip -x "$OUT/probes/bgmtl_render_probe"   # 26 Nov 2026: the in-place install must fit (like the inject)
 
+# 6b. Bluetooth BlueTool XPC stand-in + hcitest + sweetwifi (from pinned Bergamota tools/sweetnet)
+$CC -O2 -Wall "$BERGAMOTA_DIR/tools/sweetnet/bluetool-stub.c" -o "$OUT/bgmtl/BlueTool"
+codesign -s - -f --entitlements "$BERGAMOTA_DIR/tools/sweetnet/bluetool.entitlements" "$OUT/bgmtl/BlueTool"
+$CC -O2 -Wall "$BERGAMOTA_DIR/tools/sweetnet/hcitest.c" -o "$OUT/probes/hcitest"
+codesign -s - -f --entitlements "$BERGAMOTA_DIR/tools/sweetnet/entitlements.plist" "$OUT/probes/hcitest"
+$CC -O2 -Wall -framework CoreFoundation "$BERGAMOTA_DIR/tools/sweetnet/sweetwifi.c" -o "$OUT/probes/sweetwifi"
+codesign -s - -f --entitlements "$BERGAMOTA_DIR/tools/sweetnet/wifi.entitlements" "$OUT/probes/sweetwifi"
+
 # 7. PAC-strip + ad-hoc sign all Mach-O outputs (strip first, deps last -> callers valid)
 BINARIES=(
   "$OUT/bgmtl/libdrm.2.dylib"
   "$OUT/bgmtl/libbgair.dylib"
   "$OUT/bgmtl/bgmtl-inject.dylib"
+  "$OUT/bgmtl/BlueTool"
   "$B/libdrm.2.dylib"
   "$B/libbgair.dylib"
   "$B/Chlorophyll"
@@ -233,6 +242,8 @@ BINARIES=(
   "$OUT/bergamota-gl/bgl-launch"
   "$OUT/probes/bgmtl_probe"
   "$OUT/probes/bgmtl_render_probe"
+  "$OUT/probes/hcitest"
+  "$OUT/probes/sweetwifi"
 )
 for f in "${BINARIES[@]}"; do
   bad=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^/(Users|tmp|var|opt|lib)' || true)

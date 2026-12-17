@@ -189,6 +189,28 @@ def build_begonia_adt(
             ("reg", u64(0x13040000 - SOC_BASE, 0x10000)),
         ],
     )
+    bluetooth = make_node(
+        "bluetooth",
+        [
+            ph.prop(),
+            ("device_type", cstr("bluetooth")),
+            ("compatible", cstr("bluetooth,mt6785") + cstr("bluetooth,wcn3990")),
+            ("local-mac-address", bytes([0x02, 0x00, 0x5E, 0xBE, 0x60, 0x02])),
+            ("transport-encoding", u32(3)),
+            ("transport-speed", u32(3_000_000)),
+            ("vendor-id", u32(0x05AC)),
+            ("product-id", u32(0x12A0)),
+        ],
+    )
+    wlan = make_node(
+        "wlan",
+        [
+            ph.prop(),
+            ("device_type", cstr("wlan")),
+            ("compatible", cstr("wlan,mt6785") + cstr("wlan,wcn3990")),
+            ("local-mac-address", bytes([0x02, 0x00, 0x5E, 0xBE, 0x60, 0x01])),
+        ],
+    )
     arm_io = make_node(
         "arm-io",
         [
@@ -199,7 +221,7 @@ def build_begonia_adt(
             ("#size-cells", u32(2)),
             ("ranges", u64(0, SOC_BASE, SOC_SIZE)),
         ],
-        [gic, wdt, disp0, mali],
+        [gic, bluetooth, wlan, wdt, disp0, mali],
     )
 
     sweet_ufs = make_node(

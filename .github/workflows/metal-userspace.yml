@@ -81,12 +81,15 @@ jobs:
             out-metal/bgmtl/libdrm.2.dylib \
             out-metal/bgmtl/libbgair.dylib \
             out-metal/bgmtl/bgmtl-inject.dylib \
+            out-metal/bgmtl/BlueTool \
             out-metal/Chlorophyll.bundle/Chlorophyll \
             out-metal/bergamota-gl/OpenGLES.framework/OpenGLES \
             out-metal/bergamota-gl/libOSMesa.8.dylib \
             out-metal/bergamota-gl/bgl-launch \
             out-metal/probes/bgmtl_probe \
-            out-metal/probes/bgmtl_render_probe
+            out-metal/probes/bgmtl_render_probe \
+            out-metal/probes/hcitest \
+            out-metal/probes/sweetwifi
           do
             echo "=== $f ==="
             lipo -info "$f"

@@ -26,7 +26,7 @@ index 004d327..f7ad57e 100644
        /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
        if (n->num < 5) {
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..d461943 100644
+index 67912be..b232e69 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -41,7 +41,50 @@ index 67912be..d461943 100644
  /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
   * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
   * linear (MINISURF has no tiling and no compression at all). */
-@@ -230,6 +235,8 @@ struct rwa_texture {
+@@ -123,8 +128,17 @@ struct rwa_device {
+ 
+    /* Chlorophyll: the textures the context's framebuffer holds right now (no references: see fb_release). Draws and
+     * clears leave the framebuffer bound, so a pass's draws hand freedreno an EQUAL state and it keeps its batch and
+-    * its emitted state; resetting it after every draw re-dirtied all state and switched batches twice per draw. */
++    * its emitted state; resetting it after every draw re-dirtied all state and switched batches twice per draw.
++    * Begonia 968: Panfrost's panfrost_set_framebuffer_state() unconditionally sets ctx->batch = NULL and dirties all
++    * state even on an equal framebuffer, so we compare against fb_bound here and also cache CSO/viewport/scissor/stencil. */
+    struct rwa_texture *fb_color[PIPE_MAX_COLOR_BUFS], *fb_depth;
++   bool fb_bound_valid;
++   struct pipe_framebuffer_state fb_bound;
++   void *bound_blend, *bound_dsa, *bound_rast, *bound_vs, *bound_fs, *bound_velem;
++   bool vp_valid, sc_valid, sref_valid;
++   struct pipe_viewport_state bound_vp;
++   struct pipe_scissor_state bound_sc;
++   struct pipe_stencil_ref bound_sref;
+ 
+    /* Chlorophyll: the sampler views and sampler states each stage has bound (no references). A draw used to unbind
+     * them after itself and the next draw bound the same ones again, which re-dirtied freedreno's texture state and
+@@ -135,6 +149,23 @@ struct rwa_device {
+    unsigned n_bound_views[PIPE_SHADER_TYPES], n_bound_samplers[PIPE_SHADER_TYPES];
+ };
+ 
++static void
++rwa_invalidate_gfx_state(struct rwa_device *device)
++{
++   if (!device)
++      return;
++   device->fb_bound_valid = false;
++   device->bound_blend = NULL;
++   device->bound_dsa = NULL;
++   device->bound_rast = NULL;
++   device->bound_vs = NULL;
++   device->bound_fs = NULL;
++   device->bound_velem = NULL;
++   device->vp_valid = false;
++   device->sc_valid = false;
++   device->sref_valid = false;
++}
++
+ /* Unbind every stage's views and samplers if `p` (a sampler view or a sampler state) is among them, before it is freed. */
+ static void
+ unbind_tex_state(struct rwa_device *device, const void *p)
+@@ -230,6 +261,8 @@ struct rwa_texture {
     struct rwa_device *device;
     struct pipe_resource *res;
     struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
@@ -50,7 +93,22 @@ index 67912be..d461943 100644
     struct rwa_texture_shape shape;
     const char *format_name;         /* the MTLPixelFormat, spelled out */
     unsigned layers;                 /* array slices, or the six faces of a cube */
-@@ -496,6 +503,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -245,9 +278,11 @@ struct rwa_texture {
+     * pixels visible to whoever composites the surface (rwa_texture_flush_surface) */
+    unsigned surface_handle;
+ 
+-   /* Chlorophyll: its render surface (level 0, layer 0, its own format: the only one a pass makes), made when it is
+-    * first an attachment and kept, so consecutive draws into it give the same pointer (see rwa_device.fb_color) */
+-   struct pipe_surface *surface;
++   /* Begonia 968: cached render surfaces keyed by (level, slice), so progressive mip-chain blur passes
++    * (variable_blur_downsample_frag_lph) render into each requested mip level instead of overwriting level 0. */
++#define RWA_MAX_SURFS 16
++   struct pipe_surface *surfaces[RWA_MAX_SURFS];
++   unsigned nsurfaces;
+ };
+ 
+ /* the libdrm stand-in's IOSurface calls (gpu/freedreno-sweet/sweet_drm.c); struct sweet_gpu_surface_bo, first 48 bytes (ABI minor 0 layout,
+@@ -496,6 +531,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
      */
     NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
              type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
@@ -66,7 +124,7 @@ index 67912be..d461943 100644
  }
  
  struct rwa_device *
-@@ -523,30 +539,56 @@ rwa_device_open(char *why, size_t why_size)
+@@ -523,30 +567,56 @@ rwa_device_open(char *why, size_t why_size)
     bool software = debug_get_bool_option("RWA_SOFTWARE", false);
     device->software = software;
  
@@ -140,7 +198,7 @@ index 67912be..d461943 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -921,6 +963,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+@@ -921,6 +991,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     { 553, "MTLPixelFormatBGRA10_XR_sRGB (as RGBA16Float)", PIPE_FORMAT_R16G16B16A16_FLOAT },
     { 554, "MTLPixelFormatBGR10_XR (as BGRA8)",         PIPE_FORMAT_B8G8R8A8_UNORM },
     { 555, "MTLPixelFormatBGR10_XR_sRGB (as BGRA8 sRGB)", PIPE_FORMAT_B8G8R8A8_SRGB },
@@ -152,7 +210,44 @@ index 67912be..d461943 100644
     { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
     { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
     { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
-@@ -1791,6 +1838,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+@@ -1148,9 +1223,9 @@ struct rwa_surface_import {
+  * orders work on a reused resource exactly as on a long-lived one. Imported surfaces are never pooled. Entries go after
+  * 2 s; at most TEX_POOL_N of them and TEX_POOL_BYTES in all. RWA_TEX_POOL=0 turns it off.
+  */
+-#define TEX_POOL_N 24
+-#define TEX_POOL_BYTES (48ull << 20)
+-#define TEX_POOL_AGE_NS 2000000000ll
++#define TEX_POOL_N 48
++#define TEX_POOL_BYTES (64ull << 20)
++#define TEX_POOL_AGE_NS 6000000000ll
+ static struct {
+    struct rwa_device *dev;
+    struct pipe_resource *res;
+@@ -1646,12 +1721,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+        * is cached per surface ID together with a reference to the first resource made from it, which keeps that GEM handle
+        * open, so a later import of the same surface asks the kernel nothing and freedreno's handle table hands back the same
+        * BO. IOSurface IDs come from an increasing counter; the size and pixel format are part of the key besides. */
+-      enum { SBO_CACHE = 24 };   /* each entry pins its surface's memory: 128 screen-sized ones exhausted what the GPU maps (full-screen allocations refused, no backdrop for blur) */
+-      static struct { struct rwa_device *dev; int id; unsigned w, h; enum pipe_format f; struct rwa_sbo sb; struct pipe_resource *res;
+-                      uint64_t used; } sbo_cache[SBO_CACHE];
++      /* Begonia 968: split IOSurface import cache into 96 small (< 1 MiB: icons/cells/widgets/text) + 8 large
++       * (>= 1 MiB: full-screen targets/backdrops) so icons stay cached without exhausting GPU VA with large buffers. */
++      unsigned texel_est = util_format_get_blocksize(fmt->pipe);
++      bool sbo_is_large = (uint64_t)width * height * texel_est >= (1ull << 20);
++      enum { SBO_SMALL = 96, SBO_LARGE = 8 };
++      struct sbo_entry { struct rwa_device *dev; int id; unsigned w, h; enum pipe_format f; struct rwa_sbo sb;
++                         struct pipe_resource *res; uint64_t used; };
++      static struct sbo_entry sbo_small[SBO_SMALL], sbo_large[SBO_LARGE];
+       static uint64_t sbo_clock;
++      struct sbo_entry *sbo_cache = sbo_is_large ? sbo_large : sbo_small;
++      int sbo_cap = sbo_is_large ? SBO_LARGE : SBO_SMALL;
+       int sbo_slot = -1, sbo_victim = 0;
+-      for (int k = 0; k < SBO_CACHE; k++) {
++      for (int k = 0; k < sbo_cap; k++) {
+          if (sbo_cache[k].res && sbo_cache[k].dev == device && sbo_cache[k].id == import->id && sbo_cache[k].w == width &&
+              sbo_cache[k].h == height && sbo_cache[k].f == fmt->pipe) { sbo_slot = k; break; }
+          if (!sbo_cache[k].res || sbo_cache[k].used < sbo_cache[sbo_victim].used) sbo_victim = k;
+@@ -1791,6 +1873,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     return texture;
  }
  
@@ -171,7 +266,7 @@ index 67912be..d461943 100644
  struct rwa_texture *
  rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                     char *why, size_t why_size)
-@@ -1835,6 +1894,35 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
+@@ -1835,6 +1929,36 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
   * the GPU wrote (no cache maintenance, no wait). QuartzCore copies its framebuffer into a texture for every backdrop blur; done
   * on the CPU that read stale cache lines (white materials) or needed a full clean of a 10 MB surface. Refuses (-1, the caller
   * copies on the CPU instead) when the formats are not copy-compatible. */
@@ -201,13 +296,14 @@ index 67912be..d461943 100644
 +   info.mask = PIPE_MASK_RGBA;
 +   info.filter = PIPE_TEX_FILTER_LINEAR;
 +   pipe->blit(pipe, &info);
++   rwa_invalidate_gfx_state(src->device);
 +   return 0;
 +}
 +
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -1847,6 +1935,31 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+@@ -1847,6 +1971,32 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
     struct pipe_box box;
     u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
     struct pipe_context *pipe = src->device->pipe;
@@ -234,12 +330,132 @@ index 67912be..d461943 100644
 +      info.mask = PIPE_MASK_RGBA;
 +      info.filter = PIPE_TEX_FILTER_NEAREST;
 +      pipe->blit(pipe, &info);
++      rwa_invalidate_gfx_state(src->device);
 +      return 0;
 +   }
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -4133,6 +4246,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -1861,30 +2011,10 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture)
+    if (!texture || !texture->res || texture->res->last_level == 0)
+       return -1;
+    struct pipe_resource *res = texture->res;
+-   return util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0, util_max_layer(res, 0),
+-                          PIPE_TEX_FILTER_LINEAR) ? 0 : -1;
+-}
+-
+-/* Chlorophyll: the texture's cached render surface (see rwa_texture.surface). */
+-static struct pipe_surface *
+-texture_surface(struct rwa_texture *t)
+-{
+-   if (!t->surface)
+-      t->surface = t->device->pipe->create_surface(t->device->pipe, t->res,
+-                                                   &(struct pipe_surface){ .format = t->res->format });
+-   return t->surface;
+-}
+-
+-/* Bind a framebuffer of cached surfaces and remember which textures it holds. An equal state is a no-op in
+- * freedreno (util_framebuffer_state_equal compares the surface pointers), which is the point. */
+-static void
+-fb_bind(struct rwa_device *device, const struct pipe_framebuffer_state *fb, struct rwa_texture *const *color,
+-        unsigned color_count, struct rwa_texture *depth)
+-{
+-   device->pipe->set_framebuffer_state(device->pipe, fb);
+-   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
+-      device->fb_color[i] = i < color_count ? color[i] : NULL;
+-   device->fb_depth = depth;
++   bool ok = util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0, util_max_layer(res, 0),
++                             PIPE_TEX_FILTER_LINEAR);
++   rwa_invalidate_gfx_state(texture->device);
++   return ok ? 0 : -1;
+ }
+ 
+ /* Unbind the framebuffer if it holds this texture, before its surface (and the resource under it) goes. */
+@@ -1899,6 +2029,69 @@ fb_release_texture(struct rwa_device *device, struct rwa_texture *t)
+    device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+    memset(device->fb_color, 0, sizeof(device->fb_color));
+    device->fb_depth = NULL;
++   memset(&device->fb_bound, 0, sizeof(device->fb_bound));
++   device->fb_bound_valid = false;
++}
++
++/* Begonia 968: per-(level, slice) cached render surface. */
++static struct pipe_surface *
++texture_surface(struct rwa_texture *t, unsigned level, unsigned slice)
++{
++   if (!t || !t->res || level > t->res->last_level || slice >= t->layers)
++      return NULL;
++   for (unsigned i = 0; i < t->nsurfaces; i++) {
++      struct pipe_surface *s = t->surfaces[i];
++      if (s && s->u.tex.level == level && s->u.tex.first_layer == slice && s->u.tex.last_layer == slice)
++         return s;
++   }
++   struct pipe_surface tmpl = {
++      .format = t->res->format,
++      .u.tex.level = level,
++      .u.tex.first_layer = slice,
++      .u.tex.last_layer = slice,
++   };
++   struct pipe_surface *s = t->device->pipe->create_surface(t->device->pipe, t->res, &tmpl);
++   if (!s)
++      return NULL;
++   if (t->nsurfaces < RWA_MAX_SURFS) {
++      t->surfaces[t->nsurfaces++] = s;
++   } else {
++      fb_release_texture(t->device, t);
++      pipe_surface_reference(&t->surfaces[0], NULL);
++      memmove(&t->surfaces[0], &t->surfaces[1], (RWA_MAX_SURFS - 1) * sizeof(t->surfaces[0]));
++      t->surfaces[RWA_MAX_SURFS - 1] = s;
++   }
++   return s;
++}
++
++/* Bind a framebuffer of cached surfaces and remember which textures it holds. Skip calling set_framebuffer_state
++ * when the state is identical so Panfrost keeps its current batch and does not re-dirty every 3D state on every draw. */
++static void
++fb_bind(struct rwa_device *device, const struct pipe_framebuffer_state *fb, struct rwa_texture *const *color,
++        unsigned color_count, struct rwa_texture *depth)
++{
++   if (device->fb_bound_valid &&
++       device->fb_bound.width == fb->width &&
++       device->fb_bound.height == fb->height &&
++       device->fb_bound.nr_cbufs == fb->nr_cbufs &&
++       device->fb_bound.samples == fb->samples &&
++       device->fb_bound.zsbuf == fb->zsbuf) {
++      bool same = true;
++      for (unsigned i = 0; i < fb->nr_cbufs; i++) {
++         if (device->fb_bound.cbufs[i] != fb->cbufs[i]) {
++            same = false;
++            break;
++         }
++      }
++      if (same)
++         return;
++   }
++   device->pipe->set_framebuffer_state(device->pipe, fb);
++   device->fb_bound = *fb;
++   device->fb_bound_valid = true;
++   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
++      device->fb_color[i] = i < color_count ? color[i] : NULL;
++   device->fb_depth = depth;
+ }
+ 
+ 
+@@ -1908,9 +2101,11 @@ rwa_texture_destroy(struct rwa_texture *texture)
+    if (!texture)
+       return;
+    /* The framebuffer may still hold its surface (draws leave it bound): let go of it first. */
+-   if (texture->surface) {
++   if (texture->nsurfaces) {
+       fb_release_texture(texture->device, texture);
+-      pipe_surface_reference(&texture->surface, NULL);
++      for (unsigned i = 0; i < texture->nsurfaces; i++)
++         pipe_surface_reference(&texture->surfaces[i], NULL);
++      texture->nsurfaces = 0;
+    }
+    argbuf_scrub(texture->device, NULL, texture, NULL);
+    /* The view first: it holds a reference of its own on the resource. Nothing has to
+@@ -4133,6 +4328,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           if (!t->view) {
              struct pipe_sampler_view tmpl = { 0 };
              u_sampler_view_default_template(&tmpl, t->res, t->res->format);
@@ -250,7 +466,7 @@ index 67912be..d461943 100644
              t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
              if (!t->view) {
                 say(why, why_size, "%s would not make a sampler view of the %s bound at "
-@@ -4225,13 +4342,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4225,13 +4424,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
        }
     }
  
@@ -271,7 +487,70 @@ index 67912be..d461943 100644
           int sidx = info->tex_sampler[t];
           if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
              samplers[t] = orig[sidx];
-@@ -7235,7 +7357,9 @@ fail:
+@@ -4405,6 +4609,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+       .grid = { groups[0], groups[1], groups[2] },
+    };
+    pipe->launch_grid(pipe, &grid);
++   rwa_invalidate_gfx_state(device);
+ 
+    /* Waited for here, and not left to rwa_finish, because this is the call that can
+     * say which dispatch did not come back -- and because the buffers are mapped the
+@@ -4431,6 +4636,7 @@ rwa_flush(struct rwa_device *device)
+ {
+    struct pipe_fence_handle *fence = NULL;
+    device->pipe->flush(device->pipe, &fence, 0);
++   rwa_invalidate_gfx_state(device);
+    return (struct rwa_fence *)fence;
+ }
+ 
+@@ -5193,6 +5399,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+     * -- the same trap delete_compute_state is about.
+     */
+    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
++   state->device->bound_dsa = NULL;
+    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+    free(state);
+ }
+@@ -7112,6 +7319,7 @@ rwa_render_destroy(struct rwa_render *render)
+       pipe->set_vertex_buffers(pipe, 0, NULL);
+       pipe->delete_vertex_elements_state(pipe, render->velem);
+    }
++   rwa_invalidate_gfx_state(render->device);
+    if (render->vbuf)
+       pipe_resource_reference(&render->vbuf, NULL);
+ 
+@@ -7190,9 +7398,13 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+          say(why, why_size, "colour attachment %u (%s) was made without MTLTextureUsageRenderTarget", i, t->format_name);
+          goto fail;
+       }
+-      if (present++ == 0) { w = t->shape.width; h = t->shape.height ? t->shape.height : 1; }
+-      surf[i] = texture_surface(t);
+-      if (!surf[i]) { say(why, why_size, "no render surface for colour attachment %u", i); goto fail; }
++      unsigned lv = clear->color_level ? clear->color_level[i] : 0;
++      unsigned sl = clear->color_slice ? clear->color_slice[i] : 0;
++      unsigned tw = u_minify(t->shape.width, lv);
++      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
++      if (present++ == 0) { w = tw; h = th; }
++      surf[i] = texture_surface(t, lv, sl);
++      if (!surf[i]) { say(why, why_size, "no render surface for colour attachment %u (level %u slice %u)", i, lv, sl); goto fail; }
+       fb.cbufs[i] = surf[i];
+    }
+    if (present == 0 && !clear->depth) {
+@@ -7200,9 +7412,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+    }
+    if (clear->depth) {
+       struct rwa_texture *t = clear->depth;
+-      if (present == 0) { w = t->shape.width; h = t->shape.height ? t->shape.height : 1; }
+-      zsurf = texture_surface(t);
+-      if (!zsurf) { say(why, why_size, "no render surface for the depth attachment"); goto fail; }
++      unsigned dlv = clear->depth_level, dsl = clear->depth_slice;
++      if (present == 0) { w = u_minify(t->shape.width, dlv); h = u_minify(t->shape.height ? t->shape.height : 1, dlv); }
++      zsurf = texture_surface(t, dlv, dsl);
++      if (!zsurf) { say(why, why_size, "no render surface for the depth attachment (level %u slice %u)", dlv, dsl); goto fail; }
+       fb.zsbuf = zsurf;
+    }
+    fb.width = w;
+@@ -7235,7 +7448,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -281,7 +560,75 @@ index 67912be..d461943 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7577,8 +7701,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7465,14 +7680,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+              render->shape.color_format[i]);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
++      unsigned lv = draw->color_level ? draw->color_level[i] : 0;
++      unsigned tw = u_minify(t->shape.width, lv);
++      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
+       if (present++ == 0) {
+          w = tw;
+          h = th;
+       } else if (tw != w || th != h) {
+-         say(why, why_size, "colour attachment %u is %ux%u and the first one is %ux%u", i,
+-             tw, th, w, h);
++         say(why, why_size, "colour attachment %u is %ux%u (level %u) and the first one is %ux%u", i,
++             tw, th, lv, w, h);
+          return -1;
+       }
+    }
+@@ -7502,8 +7718,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+                             "could be drawn into", t->format_name);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
++      unsigned tw = u_minify(t->shape.width, draw->depth_level);
++      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, draw->depth_level);
+       if (present == 0) {
+          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
+          h = th;
+@@ -7530,7 +7746,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    }
+ 
+    /* The framebuffer, from the caller's own textures: each texture's cached surface (texture_surface), so the
+-    * draws of a pass bind an equal state, which freedreno takes as no change at all.
++    * draws of a pass bind an equal state, which freedreno/Panfrost take as no change at all.
+     */
+    struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+    struct pipe_surface *zsurf = NULL;
+@@ -7548,19 +7764,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    for (unsigned i = 0; i < draw->color_count; i++) {
+       if (!draw->color[i])
+          continue;
+-      surf[i] = texture_surface(draw->color[i]);
++      unsigned lv = draw->color_level ? draw->color_level[i] : 0;
++      unsigned sl = draw->color_slice ? draw->color_slice[i] : 0;
++      surf[i] = texture_surface(draw->color[i], lv, sl);
+       if (!surf[i]) {
+-         say(why, why_size, "%s would not make a render surface of colour attachment %u",
+-             rwa_device_name(device), i);
++         say(why, why_size, "%s would not make a render surface of colour attachment %u (level %u slice %u)",
++             rwa_device_name(device), i, lv, sl);
+          return -1;
+       }
+       fb.cbufs[i] = surf[i];
+    }
+    if (draw->depth) {
+-      zsurf = texture_surface(draw->depth);
++      zsurf = texture_surface(draw->depth, draw->depth_level, draw->depth_slice);
+       if (!zsurf) {
+-         say(why, why_size, "%s would not make a render surface of the depth attachment",
+-             rwa_device_name(device));
++         say(why, why_size, "%s would not make a render surface of the depth attachment (level %u slice %u)",
++             rwa_device_name(device), draw->depth_level, draw->depth_slice);
+          return -1;
+       }
+       fb.zsbuf = zsurf;
+@@ -7577,8 +7795,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -292,7 +639,7 @@ index 67912be..d461943 100644
  
     fb_bind(device, &fb, draw->color, draw->color_count, draw->depth);
  
-@@ -7587,7 +7713,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7587,7 +7807,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * colour cache had not written back yet (the pass's clear colour): Control Center's blur passes came out with one
      * triangle of each quad white (CoreAnimation's Tc3sA2Xhf_Idst after the downsample draw), and which half depended on
      * timing. FRAMEBUFFER: wait for idle, flush CCU colour/depth, flush and invalidate the texture cache. */
@@ -307,8 +654,126 @@ index 67912be..d461943 100644
        pipe->texture_barrier(pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
  
     /* The viewport, and now its z as well. Gallium's window depth is
+@@ -7597,23 +7824,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * freedreno hands exactly that to GRAS_CL_Z_CLAMP). The default is { 0, 1 }, the
+     * identity, which is the 1.0/0.0 every draw before depth existed used.
+     */
++   float vp_x = 0.0f, vp_y = 0.0f, vp_w = (float)w, vp_h = (float)h;
+    float znear = draw->depth_range ? draw->depth_range[0] : 0.0f;
+    float zfar = draw->depth_range ? draw->depth_range[1] : 1.0f;
+-   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+-      /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
+-       * here. Metal's render-target origin is the top left and its NDC y points up, so clip
+-       * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
+-       * OpenGL's drawable rule and what this code did until now (docs/metal.md 10.28). Mesa
+-       * negates y in exactly this place, for exactly this reason, when it draws to a window.
+-       *
+-       * It is landed only now because until the varying was fixed (10.32) nothing could see
+-       * it: every draw of the corpus either writes a constant or samples one fixed texel, and
+-       * over a constant an orientation is invisible. The sixteen-pixel grid of 10.32 is what
+-       * it is landed against -- it must turn from (100+x, 200+y, ...) into
+-       * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
+-       */
+-      .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
+-      .translate = { w / 2.0f, h / 2.0f, znear } });
++   if (draw->viewport) {
++      vp_x = draw->viewport[0];
++      vp_y = draw->viewport[1];
++      vp_w = draw->viewport[2];
++      vp_h = draw->viewport[3];
++      znear = draw->viewport[4];
++      zfar = draw->viewport[5];
++   }
++   {
++      struct pipe_viewport_state vp = {
++         .scale = { vp_w / 2.0f, -(vp_h / 2.0f), zfar - znear },
++         .translate = { vp_x + vp_w / 2.0f, vp_y + vp_h / 2.0f, znear },
++      };
++      if (!device->vp_valid || memcmp(&device->bound_vp, &vp, sizeof(vp)) != 0) {
++         pipe->set_viewport_states(pipe, 0, 1, &vp);
++         device->bound_vp = vp;
++         device->vp_valid = true;
++      }
++   }
+ 
+    {
+       /* Chlorophyll: Metal's scissor test (see rwa_draw.scissor), clamped to the attachment as Metal requires. */
+@@ -7624,24 +7856,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+          unsigned y1 = MIN2((uint64_t)draw->scissor[1] + draw->scissor[3], h);
+          sc = (struct pipe_scissor_state){ .minx = x0, .miny = y0, .maxx = x1, .maxy = y1 };
+       }
+-      pipe->set_scissor_states(pipe, 0, 1, &sc);
++      if (!device->sc_valid || memcmp(&device->bound_sc, &sc, sizeof(sc)) != 0) {
++         pipe->set_scissor_states(pipe, 0, 1, &sc);
++         device->bound_sc = sc;
++         device->sc_valid = true;
++      }
++   }
++   if (device->bound_blend != render->blend) {
++      pipe->bind_blend_state(pipe, render->blend);
++      device->bound_blend = render->blend;
+    }
+-   pipe->bind_blend_state(pipe, render->blend);
+    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
+     * behaviour with no MTLDepthStencilState set: no test and no write.
+     */
+-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
+-                                                                  : render->dsa);
++   void *want_dsa = draw->depth_stencil ? draw->depth_stencil->cso : render->dsa;
++   if (device->bound_dsa != want_dsa) {
++      pipe->bind_depth_stencil_alpha_state(pipe, want_dsa);
++      device->bound_dsa = want_dsa;
++   }
+    /* Metal keeps the reference value on the encoder and not in the state object, so it
+     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
+     * width; Metal's is a uint32 and only those bits can match anything.
+     */
+-   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
+-      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
+-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } });
+-   pipe->bind_rasterizer_state(pipe, render->rast);
+-   pipe->bind_vs_state(pipe, render->vs_cso);
+-   pipe->bind_fs_state(pipe, render->fs_cso);
++   {
++      struct pipe_stencil_ref sref = {
++         .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
++                        (uint8_t)(draw->stencil_reference[1] & 0xff) },
++      };
++      if (!device->sref_valid || memcmp(&device->bound_sref, &sref, sizeof(sref)) != 0) {
++         pipe->set_stencil_ref(pipe, sref);
++         device->bound_sref = sref;
++         device->sref_valid = true;
++      }
++   }
++   if (device->bound_rast != render->rast) {
++      pipe->bind_rasterizer_state(pipe, render->rast);
++      device->bound_rast = render->rast;
++   }
++   if (device->bound_vs != render->vs_cso) {
++      pipe->bind_vs_state(pipe, render->vs_cso);
++      device->bound_vs = render->vs_cso;
++   }
++   if (device->bound_fs != render->fs_cso) {
++      pipe->bind_fs_state(pipe, render->fs_cso);
++      device->bound_fs = render->fs_cso;
++   }
+ 
+    /*
+     * The vertex state, bound on BOTH paths and never NULL.
+@@ -7712,7 +7971,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
+     * other order worked; it worked by permission and not by contract.
+     */
+-   pipe->bind_vertex_elements_state(pipe, render->velem);
++   if (device->bound_velem != render->velem) {
++      pipe->bind_vertex_elements_state(pipe, render->velem);
++      device->bound_velem = render->velem;
++   }
+    pipe->set_vertex_buffers(pipe, nvb, vbs);
+ 
+    struct rwa_bound fbound = { 0 }, vbound = { 0 };
 diff --git a/air/air_metal.h b/air/air_metal.h
-index ee2b232..3f126f6 100644
+index ee2b232..b004ad0 100644
 --- a/air/air_metal.h
 +++ b/air/air_metal.h
 @@ -184,6 +184,7 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
@@ -327,6 +792,33 @@ index ee2b232..3f126f6 100644
  int rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                       struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3]);
  /* Chlorophyll: generateMipmapsForTexture on the GPU, levels 1..last from level 0 (0 or -1). */
+@@ -1317,6 +1319,15 @@ struct rwa_draw {
+ 	 * left origin, which is Gallium's window space under this library's flipped
+ 	 * viewport. Appended, like the fields above. */
+ 	const unsigned *scissor;
++
++	/* Begonia 968: full MTLViewport { originX, originY, width, height, znear, zfar }
++	 * and per-attachment mip level / array slice (NULL = full attachment / level 0, slice 0).
++	 * Required for CoreAnimation variable_blur mip-chain downsampling and CoreImage sub-rect passes. */
++	const float *viewport;
++	const unsigned *color_level;
++	const unsigned *color_slice;
++	unsigned depth_level;
++	unsigned depth_slice;
+ };
+ 
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -1337,6 +1348,10 @@ struct rwa_clear {
+ 	struct rwa_texture *depth;
+ 	const float *clear_depth;
+ 	const unsigned *clear_stencil;
++	const unsigned *color_level;
++	const unsigned *color_slice;
++	unsigned depth_level;
++	unsigned depth_slice;
+ };
+ int rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char *why, size_t why_size);
+ 
 diff --git a/air/air_to_nir.c b/air/air_to_nir.c
 index d452c3a..3472760 100644
 --- a/air/air_to_nir.c
@@ -449,7 +941,7 @@ index 943d9ac..3937144 100644
        setenv("CA_DISABLE_DIRTY_REGIONS", "1", 1);
        ilog("backboardd: CA_DISABLE_DIRTY_REGIONS=1");
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
-index d36d906..75164b7 100644
+index d36d906..fd21860 100644
 --- a/plugin/chlorophyll_plugin.m
 +++ b/plugin/chlorophyll_plugin.m
 @@ -25,6 +25,23 @@
@@ -492,16 +984,25 @@ index d36d906..75164b7 100644
        [self release];   /* fully initialized here: BGMTLDevice's own teardown, as bgmtl_create_device does */
        return nil;
     }
-@@ -136,6 +155,7 @@ chl_refusal(unsigned *minor)
+@@ -135,7 +154,16 @@ chl_refusal(unsigned *minor)
+        * Off: those images are decoded and uploaded as ordinary textures.
         */
        setenv("CA_USE_CGTEXTUREDATA", "0", 0);
++      /*
++       * Begonia 968: disable Apple framebuffer/IOSurface compression and deep framebuffers in every
++       * Chlorophyll client (WidgetRenderer, Photos, PosterBoard, SBRendererService), matching bgmtl_inject.m.
++       */
++      setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 0);
++      CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++      CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++      CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
        os_log(chl_log(), "%{public}s[%d]: Chlorophyll device made", name, getpid());
 +      chl_filelog("Chlorophyll device made");
     }
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..842345d 100644
+index b3a614e..a1849e0 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,6 +18,7 @@
@@ -591,7 +1092,21 @@ index b3a614e..842345d 100644
  #define BG_MAX_BINDINGS 16
  
  // provided by the injection dylib (gpu/metal/inject), absent in the test tools
-@@ -175,6 +248,9 @@ enum { BG_WORK_DISPATCH, BG_WORK_COPY, BG_WORK_FILL, BG_WORK_DRAW, BG_WORK_TEXCO
+@@ -159,6 +232,8 @@ enum { BG_WORK_DISPATCH, BG_WORK_COPY, BG_WORK_FILL, BG_WORK_DRAW, BG_WORK_TEXCO
+    unsigned vcount;
+    id color[8];
+    unsigned color_count;
++   unsigned color_level[8], color_slice[8];
++   unsigned depth_level, depth_slice;
+    BOOL clear;
+    float clear_color[4];
+    NSUInteger primitive, vstart, vcount_verts;
+@@ -172,9 +247,14 @@ enum { BG_WORK_DISPATCH, BG_WORK_COPY, BG_WORK_FILL, BG_WORK_DRAW, BG_WORK_TEXCO
+    unsigned clear_stencil, stencil_ref[2];
+    BOOL have_range;
+    float depth_range[2];
++   BOOL have_viewport;
++   float viewport[6];
     BOOL have_scissor;
     unsigned scissor[4];
     // texture blits: source/destination slice+level, origins and the size of the region, buffer layout
@@ -601,7 +1116,7 @@ index b3a614e..842345d 100644
     unsigned clear_mask;            // BG_WORK_CLEAR: bit i = colour attachment i is MTLLoadActionClear to clear_vals[i]
     float clear_vals[8][4];
     NSUInteger t_sslice, t_slevel, t_dslice, t_dlevel, t_sorg[3], t_dorg[3], t_size[3], t_bpr, t_bpi;
-@@ -265,8 +341,12 @@ bg_install_fallback(Class c)
+@@ -265,8 +345,12 @@ bg_install_fallback(Class c)
     char _why[512];
     BOOL _assertions;
     NSMutableDictionary *_nulls;    // zero textures for unbound slots, by type and element
@@ -614,7 +1129,7 @@ index b3a614e..842345d 100644
  - (id)bgNullTextureForType:(unsigned)type element:(unsigned)element;
  - (NSString *)bgWhy;
  - (id)bgFail:(NSError **)error with:(NSString *)reason;
-@@ -279,6 +359,7 @@ bg_install_fallback(Class c)
+@@ -279,6 +363,7 @@ bg_install_fallback(Class c)
     NSUInteger _length;
     void *_mapped;                               // the GPU memory when _contents is a caller's (newBufferWithBytesNoCopy)
     void (^_deallocator)(void *, NSUInteger);
@@ -622,7 +1137,7 @@ index b3a614e..842345d 100644
  }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device length:(NSUInteger)length;
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device bytesNoCopy:(void *)p length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))dealloc;
-@@ -307,9 +388,13 @@ bg_install_fallback(Class c)
+@@ -307,9 +392,13 @@ bg_install_fallback(Class c)
     NSInteger _status;
     NSMutableArray *_completed, *_scheduled, *_presents;   // handlers; drawables to present once the work has completed
     dispatch_group_t _done;                                 // left when the completion (fence) has run: waitUntilCompleted
@@ -636,7 +1151,7 @@ index b3a614e..842345d 100644
  @end
  
  @interface BGMTLComputeEncoder : _MTLCommandEncoder {
-@@ -343,7 +428,20 @@ bg_install_fallback(Class c)
+@@ -343,7 +432,22 @@ bg_install_fallback(Class c)
     const void *_ncBytes; // newTextureWithBytesNoCopy: the caller's memory, refreshed from at each use like _linSrc
     NSUInteger _ncLength;
     void (^_ncDealloc)(void *, NSUInteger);
@@ -649,6 +1164,8 @@ index b3a614e..842345d 100644
 +   NSUInteger _ycc;      // Loxy 950: Apple's private biplanar 8-bit YCbCr format (500/502/503) shown through an RGBA shadow
 +   uint32_t _shadowSeed;
 +   uint64_t _ncGen, _linGen;   // the replay that last refreshed it from _ncBytes / _linSrc (see bg_replay_gen)
++   uint64_t _ncHash, _linHash; // Begonia 968: content hash to skip unchanged uploads (avoids Panfrost GPU stalls)
++   BOOL _ncHasHash, _linHasHash;
 +}
 +- (void)shadowRefreshLocked;
 +- (void)shadowWriteBack;
@@ -658,7 +1175,7 @@ index b3a614e..842345d 100644
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d;
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d iosurface:(void *)surface plane:(NSUInteger)plane;
  - (struct rwa_texture *)rwaTexture;
-@@ -353,6 +451,8 @@ bg_install_fallback(Class c)
+@@ -353,6 +457,8 @@ bg_install_fallback(Class c)
  @interface BGMTLSampler : _MTLSamplerState {
     BGMTLDevice *_owner;
     struct rwa_sampler *_smp;
@@ -667,7 +1184,25 @@ index b3a614e..842345d 100644
  }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLSamplerDescriptor *)d;
  - (struct rwa_sampler *)rwaSampler;
-@@ -416,6 +516,36 @@ ensure_protocol(Class cls, const char *proto)
+@@ -388,6 +494,8 @@ bg_install_fallback(Class c)
+    unsigned _thigh, _shigh;
+    id _color[8];
+    unsigned _ncolor;
++   unsigned _color_level[8], _color_slice[8];
++   unsigned _depth_level, _depth_slice;
+    unsigned _clear_mask;           // colour attachments cleared at the start of the pass
+    float _clear_vals[8][4];
+    NSMutableArray *_scratch;
+@@ -397,6 +505,8 @@ bg_install_fallback(Class c)
+    unsigned _clear_stencil_v, _stencil_ref[2];
+    BOOL _have_range;
+    float _range[2];
++   BOOL _have_viewport;
++   float _viewport[6];
+    BOOL _have_scissor;
+    unsigned _scissor[4];
+ }
+@@ -416,6 +526,36 @@ ensure_protocol(Class cls, const char *proto)
  }
  
  @implementation BGMTLDevice
@@ -704,7 +1239,7 @@ index b3a614e..842345d 100644
  
  + (void)load
  {
-@@ -445,6 +575,8 @@ ensure_protocol(Class cls, const char *proto)
+@@ -445,6 +585,8 @@ ensure_protocol(Class cls, const char *proto)
  
  - (void)dealloc
  {
@@ -713,7 +1248,7 @@ index b3a614e..842345d 100644
     if (_rwa) rwa_device_close(_rwa);
     [super dealloc];
  }
-@@ -600,6 +732,7 @@ ensure_protocol(Class cls, const char *proto)
+@@ -600,6 +742,7 @@ ensure_protocol(Class cls, const char *proto)
     return [[BGMTLCommandQueue alloc] initWithBGDevice:self descriptor:use];
  }
  
@@ -721,7 +1256,7 @@ index b3a614e..842345d 100644
  // -- libraries from files: system metallibs (QuartzCore's default.metallib) are fat wrappers, slice 0 the AIR container
  // ("MTLB"), slice 1 precompiled Apple GPU code. _MTLDevice's own URL/bundle loaders pick the slice through MTLLoader by the
  // device's target architecture, which this device does not have (assertion "Target device architecture is nil"), so the
-@@ -724,6 +857,25 @@ bg_air_slice(NSData *d)
+@@ -724,6 +867,25 @@ bg_air_slice(NSData *d)
     return [[BGMTLSampler alloc] initWithBGDevice:self descriptor:d];
  }
  
@@ -747,17 +1282,19 @@ index b3a614e..842345d 100644
  - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
  {
     static SEL bitcode;
-@@ -758,7 +910,8 @@ bg_air_slice(NSData *d)
+@@ -758,7 +920,10 @@ bg_air_slice(NSData *d)
     shape.sample_count = (unsigned)[descriptor sampleCount];
     for (unsigned i = 0; i < 8; i++) {
        MTLRenderPipelineColorAttachmentDescriptor *a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 -      shape.color_format[i] = a ? (unsigned)[a pixelFormat] : 0;
 +      // only attachment 1 and up: MercuryPoster's SDF is attachment 1; attachment 0 may be an IOSurface it presents
-+      shape.color_format[i] = a ? bg_rt_format_remap((unsigned)[a pixelFormat], i >= 1) : 0;
++      unsigned pf = a ? (unsigned)[a pixelFormat] : 0;
++      if (pf == 500 || pf == 502 || pf == 503 || pf == 542) pf = 70;   // Begonia 968: matches RGBA8 shadow for biplanar IOSurfaces
++      shape.color_format[i] = pf ? bg_rt_format_remap(pf, i >= 1) : 0;
        if (shape.color_format[i]) shape.color_count = i + 1;
        if (!a) { shape.color_blend[i].write_mask = 0xf; continue; }
        shape.color_blend[i].blending_enabled = [a isBlendingEnabled];
-@@ -796,10 +949,24 @@ bg_air_slice(NSData *d)
+@@ -796,10 +961,24 @@ bg_air_slice(NSData *d)
     char why[512] = { 0 };
     struct rwa_render_info info;
     memset(&info, 0, sizeof(info));
@@ -786,7 +1323,7 @@ index b3a614e..842345d 100644
     if (!r) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
     BGMTLRenderPipeline *p = [[BGMTLRenderPipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_render_destroy(r); bg_unlock(); return [self bgFail:error with:@"_MTLRenderPipelineState refused to initialise"]; }
-@@ -813,6 +980,29 @@ bg_air_slice(NSData *d)
+@@ -813,6 +992,29 @@ bg_air_slice(NSData *d)
     BG_LOG("render pipeline %s + %s: vertex_buffers=%u fragment_buffers=%u fragment_textures=%u samplers=%u streams=%u\n",
            vertex ? [[vertex name] UTF8String] : "(generated)", [[fragment name] UTF8String], info.vertex_buffers, info.fragment_buffers,
            info.fragment_textures, info.fragment_samplers, info.vertex_streams);
@@ -816,7 +1353,7 @@ index b3a614e..842345d 100644
     return p;
  }
  
-@@ -828,9 +1018,20 @@ bg_air_slice(NSData *d)
+@@ -828,9 +1030,20 @@ bg_air_slice(NSData *d)
     if (!air.length) return [self bgFail:error with:@"function has no bitcode"];
     char why[512] = { 0 };
     struct rwa_compute_info info = { 0 };
@@ -840,7 +1377,7 @@ index b3a614e..842345d 100644
     if (!c) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
     BGMTLComputePipeline *p = [[BGMTLComputePipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_compute_destroy(c); bg_unlock(); return [self bgFail:error with:@"_MTLComputePipelineState refused to initialise"]; }
-@@ -903,7 +1104,16 @@ bg_air_slice(NSData *d)
+@@ -903,7 +1116,16 @@ bg_air_slice(NSData *d)
     if (_deallocator) { _deallocator(_contents, _length); Block_release(_deallocator); }
     [super dealloc];
  }
@@ -858,7 +1395,7 @@ index b3a614e..842345d 100644
  - (void *)contents { return _contents; }
  - (NSUInteger)length { return _length; }
  - (id)device { return _owner; }
-@@ -980,9 +1190,30 @@ bg_air_slice(NSData *d)
+@@ -980,9 +1202,30 @@ bg_air_slice(NSData *d)
  {
     [_queue release]; [_work release]; [_error release]; [_completed release]; [_scheduled release]; [_presents release];
     if (_done) dispatch_release(_done);
@@ -889,7 +1426,7 @@ index b3a614e..842345d 100644
  - (void)bgRecord:(BGWork *)w { [_work addObject:w]; }
  - (NSInteger)status { return _status; }
  - (NSError *)error { return _error; }
-@@ -1066,8 +1297,10 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1066,8 +1309,10 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  {
     static int on = -1;
     static uint64_t win_start, last_end, n, draws, enc, wait, gap, enc_max, wait_max;
@@ -900,7 +1437,7 @@ index b3a614e..842345d 100644
     if (win_start == 0) win_start = t_begin;
     uint64_t e = t_flushed - t_begin, w = t_waited - t_flushed;
     if (last_end && t_begin > last_end) gap += t_begin - last_end;
-@@ -1075,19 +1308,45 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1075,19 +1320,45 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     n++; draws += ndraw; enc += e; wait += w;
     if (e > enc_max) enc_max = e;
     if (w > wait_max) wait_max = w;
@@ -950,7 +1487,7 @@ index b3a614e..842345d 100644
     bgmtl_note_committed();
     BG_TRACE("commit: %lu recorded commands\n", (unsigned long)[_work count]);
     uint64_t t_begin = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-@@ -1095,6 +1354,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1095,6 +1366,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     _status = 2;   // Committed
     char why[512] = { 0 };
     bg_lock();
@@ -959,7 +1496,33 @@ index b3a614e..842345d 100644
     for (BGWork *w in _work) {
        if (w->kind == BG_WORK_DISPATCH) {
           struct rwa_buffer *bufs[BG_MAX_BINDINGS] = { NULL };
-@@ -1169,8 +1430,120 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1120,6 +1393,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+          struct rwa_clear cl;
+          memset(&cl, 0, sizeof(cl));
+          cl.color = colors; cl.color_count = w->color_count; cl.color_mask = w->clear_mask;
++         cl.color_level = w->color_level; cl.color_slice = w->color_slice;
++         cl.depth_level = w->depth_level; cl.depth_slice = w->depth_slice;
+          memcpy(cl.color_value, w->clear_vals, sizeof(cl.color_value));
+          if (w->depth) cl.depth = [(BGMTLTexture *)w->depth rwaTexture];
+          if (w->clear_depth_set) cl.clear_depth = &w->clear_depth;
+@@ -1148,6 +1423,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+          struct rwa_draw dr;
+          memset(&dr, 0, sizeof(dr));
+          dr.color = colors; dr.color_count = w->color_count;
++         dr.color_level = w->color_level; dr.color_slice = w->color_slice;
++         dr.depth_level = w->depth_level; dr.depth_slice = w->depth_slice;
+          dr.clear_color = w->clear ? w->clear_color : NULL;
+          if (w->depth) dr.depth = [(BGMTLTexture *)w->depth rwaTexture];
+          if (w->clear_depth_set) dr.clear_depth = &w->clear_depth;
+@@ -1155,6 +1432,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+          if (w->depth_state) dr.depth_stencil = [(BGMTLDepthStencil *)w->depth_state rwaState];
+          dr.stencil_reference[0] = w->stencil_ref[0]; dr.stencil_reference[1] = w->stencil_ref[1];
+          if (w->have_range) dr.depth_range = w->depth_range;
++         if (w->have_viewport) dr.viewport = w->viewport;
+          if (w->have_scissor) dr.scissor = w->scissor;
+          dr.vertex = (struct rwa_bindings){ .buffers = vb, .buffer_count = w->vcount };
+          dr.fragment = (struct rwa_bindings){ .buffers = fb, .buffer_count = w->count, .textures = texs, .texture_count = w->texture_count,
+@@ -1169,8 +1447,120 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           /* A draw the runtime refuses is skipped and logged, and the rest of the command buffer still runs. Failing the
            * whole command buffer left the frame's later passes undrawn (the wallpaper area black or grey, stale wedges in
            * the poster editor) and counted towards the watchdog that switches Metal off. */
@@ -1080,7 +1643,7 @@ index b3a614e..842345d 100644
           // debugging (/private/var/tmp/bgmtl.dumpatt with the trace): colour 0 right after each blur-chain draw, before any
           // later draw of the pass touches it
           if (bg_trace() && w->color_count && w->color[0] && access("/private/var/tmp/bgmtl.dumpatt", F_OK) == 0 &&
-@@ -1194,7 +1567,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1194,7 +1584,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        } else if (w->kind == BG_WORK_MIPMAPS) {
           if (rwa_texture_generate_mipmaps([(BGMTLTexture *)w->dst rwaTexture]) != 0)
              BG_LOG("blit: generateMipmapsForTexture: no mip chain made\n");
@@ -1089,7 +1652,7 @@ index b3a614e..842345d 100644
                   rwa_texture_copy([(BGMTLTexture *)w->src rwaTexture], (unsigned)w->t_slevel, (unsigned)w->t_sslice,
                                    (const unsigned[3]){ (unsigned)w->t_sorg[0], (unsigned)w->t_sorg[1], (unsigned)w->t_sorg[2] },
                                    [(BGMTLTexture *)w->dst rwaTexture], (unsigned)w->t_dlevel, (unsigned)w->t_dslice,
-@@ -1210,12 +1583,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1210,12 +1600,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
              memmove((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, (uint8_t *)[(BGMTLBuffer *)w->src contents] + w->src_off, w->size);
           else
              memset((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, w->fill, w->size);
@@ -1120,7 +1683,7 @@ index b3a614e..842345d 100644
     dispatch_group_enter(_done);
     // In the compositor "scheduled" is reported only when the GPU has FINISHED: the render server hands a framebuffer to the
     // display from the scheduled notification / waitUntilScheduled, and this display path has no GPU write fence on the surface,
-@@ -1231,6 +1622,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1231,6 +1639,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        _status = 3;   // Scheduled
     struct rwa_fence *fence = _status != 5 ? rwa_flush([dev rwa]) : NULL;
     uint64_t t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -1128,7 +1691,7 @@ index b3a614e..842345d 100644
     bg_unlock();
     if (!defer_scheduled) {
        for (void (^h)(id) in _scheduled) h(self);
-@@ -1265,6 +1657,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1265,6 +1674,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           [self bgFailWith:[NSString stringWithUTF8String:w2] code:3];
        else
           _status = 4;   // Completed: the fence has been paid
@@ -1141,7 +1704,7 @@ index b3a614e..842345d 100644
        rwa_fence_release([dev rwa], fence);
        [self bgCompleteFrom:t_begin];
        dispatch_group_leave(_done);
-@@ -1285,6 +1683,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1285,6 +1700,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     // round trip per attachment per commit over 10 MB surfaces (the largest cost in the first Metal-compositor profiles).
     static int in_compositor = -1;
     if (in_compositor < 0) in_compositor = getenv("BGMTL_BB") != NULL;
@@ -1161,7 +1724,7 @@ index b3a614e..842345d 100644
     if (_status == 4 && !in_compositor) {
        NSMutableSet *written = nil;
        for (BGWork *w in _work)
-@@ -1413,6 +1824,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1413,6 +1841,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        }
     }
     [_presents removeAllObjects];
@@ -1173,7 +1736,7 @@ index b3a614e..842345d 100644
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
  }
-@@ -1472,6 +1888,9 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1472,6 +1905,9 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setSamplerState:(id)s atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _samplers[i] = s; if (i + 1 > _shigh) _shigh = (unsigned)i + 1; } }
  - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
  {
@@ -1183,7 +1746,7 @@ index b3a614e..842345d 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:length < 16 ? 16 : length options:0] autorelease];
     if (!b) { BG_LOG("setBytes: no buffer\n"); return; }
     [_scratch addObject:b];
-@@ -1588,6 +2007,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1588,6 +2024,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  
  // ---- texture / sampler / render pipeline ----------------------------------------------------------------------------
@@ -1219,7 +1782,7 @@ index b3a614e..842345d 100644
  @implementation BGMTLTexture
  + (void)load { ensure_protocol(self, "MTLTexture"); ensure_protocol(self, "MTLTextureImplementation"); }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d
-@@ -1602,7 +2050,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1602,7 +2067,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     self = [super init];
     if (!self) return nil;
     if (![device rwa] || !d) { [self release]; return nil; }
@@ -1229,7 +1792,7 @@ index b3a614e..842345d 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2064,91 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2081,91 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -1321,7 +1884,7 @@ index b3a614e..842345d 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,8 +2174,220 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,48 +2191,494 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -1337,53 +1900,83 @@ index b3a614e..842345d 100644
 +   size_t cw = IOSurfaceGetWidthOfPlane(s, 1), ch = IOSurfaceGetHeightOfPlane(s, 1);
 +   unsigned w = _shape.width < yw ? _shape.width : (unsigned)yw, h = _shape.height < yh ? _shape.height : (unsigned)yh;
 +   unsigned sx = (cw && cw * 2 <= yw + 1) ? 2 : 1, sy = (ch && ch * 2 <= yh + 1) ? 2 : 1;
-+   if (_ycc == 542) {   // 962: RGB8_444_2P - B, G, R, x in plane 0 (Apple's 32-bit order), alpha in plane 1
++   if (_ycc == 542) {   // Begonia 968: 542 = MTLPixelFormatRGB8_444_2P ('_RB4', '444f', or 4-bpe + alpha)
++      size_t bpe0 = IOSurfaceGetBytesPerElementOfPlane(s, 0);
 +      size_t ab = IOSurfaceGetBytesPerElementOfPlane(s, 1);
++      if (!bpe0) bpe0 = 1;
 +      if (!ab) ab = 1;
 +      OSType fcc = IOSurfaceGetPixelFormat(s);
-+      /* 964: widgets still showed nothing. What the surface is, once per size: its pixel format, the planes, and raw bytes of
-+       * plane 0 / plane 1 at the centre and a quarter in, to settle the layout. 'b3a8' (30RGBLE_8A_BiPlanar: 10-bit RGB in
-+       * 32 bits, extended range 384..895, alpha plane) is converted as such; anything else stays B, G, R, x. */
 +      {
 +         static unsigned toldr;
 +         if (toldr++ < 6 && Y && C && w > 4 && h > 4) {
-+            const uint8_t *p0 = Y + (size_t)(h / 2) * ys + (size_t)(w / 2) * 4, *p1 = Y + (size_t)(h / 4) * ys + (size_t)(w / 4) * 4;
++            const uint8_t *p0 = Y + (size_t)(h / 2) * ys + (size_t)(w / 2) * bpe0;
 +            const uint8_t *a0 = C + (size_t)(h / 2 < ch ? h / 2 : 0) * cs + (size_t)(w / 2 < cw ? w / 2 : 0) * ab;
 +            BG_LOG("IOSurface %d 542: pixel format '%c%c%c%c' %#x, plane 0 %zux%zu bpe %zu bpr %zu, plane 1 %zux%zu bpe %zu bpr %zu; "
-+                   "centre %02x %02x %02x %02x / alpha %02x, quarter %02x %02x %02x %02x\n", (int)IOSurfaceGetID(s),
++                   "centre p0=%02x p1=%02x %02x\n", (int)IOSurfaceGetID(s),
 +                   (char)(fcc >> 24), (char)(fcc >> 16), (char)(fcc >> 8), (char)fcc, (unsigned)fcc, yw, yh,
-+                   IOSurfaceGetBytesPerElementOfPlane(s, 0), ys, cw, ch, ab, cs, p0[0], p0[1], p0[2], p0[3], a0[0], p1[0], p1[1],
-+                   p1[2], p1[3]);
++                   bpe0, ys, cw, ch, ab, cs, p0[0], a0[0], ab >= 2 ? a0[1] : 0);
 +         }
 +      }
-+      const BOOL xr10 = fcc == 0x62336138u;   // 'b3a8'
-+      uint32_t *px = (Y && C && w && h) ? malloc((size_t)w * h * 4) : NULL;
-+      if (px) {
-+         for (unsigned y = 0; y < h; y++) {
-+            const uint8_t *cr0 = Y + (size_t)y * ys;
-+            const uint8_t *ar = C + (size_t)(y < ch ? y : (ch ? ch - 1 : 0)) * cs;
-+            uint32_t *o = px + (size_t)y * w;
-+            for (unsigned x = 0; x < w; x++) {
-+               const uint8_t *c = cr0 + (size_t)x * 4;
-+               uint32_t a = (x < cw) ? ar[(size_t)x * ab] : 0xffu;
-+               if (xr10) {   // little-endian B 0-9, G 10-19, R 20-29, extended range: 384 = 0.0, 895 = 1.0
-+                  uint32_t v = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
-+                  int bb = (int)(v & 0x3ffu), gg = (int)((v >> 10) & 0x3ffu), rr = (int)((v >> 20) & 0x3ffu);
-+                  bb = (bb - 384) * 255 / 510; gg = (gg - 384) * 255 / 510; rr = (rr - 384) * 255 / 510;
-+                  bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb); gg = gg < 0 ? 0 : (gg > 255 ? 255 : gg); rr = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
-+                  o[x] = (uint32_t)rr | ((uint32_t)gg << 8) | ((uint32_t)bb << 16) | (a << 24);
-+               } else
-+                  o[x] = (uint32_t)c[2] | ((uint32_t)c[1] << 8) | ((uint32_t)c[0] << 16) | (a << 24);   // RGBA8 bytes: R, G, B, A
++      if (bpe0 == 1 && ab == 2 && (fcc == 0x34343466u || fcc == 0x34343476u)) {
++         // '444f' / '444v': true 4:4:4 biplanar YCbCr -> fall through to the YCbCr converter below (sx=1, sy=1)
++      } else if (bpe0 == 1 && ab == 2) {
++         // '_RB4' (MTLPixelFormatRGB8_444_2P): plane 0 = G (1 B/px), plane 1 = R, B (2 B/px), opaque alpha 0xff
++         uint32_t *px = (Y && C && w && h && cw && ch) ? malloc((size_t)w * h * 4) : NULL;
++         if (px) {
++            const size_t nband = (h + 15) / 16;
++            dispatch_apply(nband, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
++               const unsigned y0 = (unsigned)band * 16u, y1 = y0 + 16u < h ? y0 + 16u : h;
++               for (unsigned y = y0; y < y1; y++) {
++                  const uint8_t *p0 = Y + (size_t)y * ys;
++                  const uint8_t *p1 = C + (size_t)(y < ch ? y : ch - 1) * cs;
++                  uint32_t *o = px + (size_t)y * w;
++                  for (unsigned x = 0; x < w; x++) {
++                     size_t cx = x < cw ? x : cw - 1;
++                     uint32_t g = p0[x];
++                     uint32_t r = p1[cx * 2];
++                     uint32_t b = p1[cx * 2 + 1];
++                     o[x] = r | (g << 8) | (b << 16) | 0xff000000u;
++                  }
++               }
++            });
++            char why[256] = { 0 };
++            const unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
++            if (rwa_texture_write(_tex, 0, 0, org, sz, px, (size_t)w * 4, why, sizeof(why)) != 0)
++               BG_LOG("IOSurface %d _RB4 refresh: %s\n", (int)IOSurfaceGetID(s), why);
++            free(px);
++         }
++         IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, &seed);
++         return;
++      } else {
++         const BOOL xr10 = fcc == 0x62336138u;   // 'b3a8'
++         uint32_t *px = (Y && C && w && h && bpe0 >= 4) ? malloc((size_t)w * h * 4) : NULL;
++         if (px) {
++            for (unsigned y = 0; y < h; y++) {
++               const uint8_t *cr0 = Y + (size_t)y * ys;
++               const uint8_t *ar = C + (size_t)(y < ch ? y : (ch ? ch - 1 : 0)) * cs;
++               uint32_t *o = px + (size_t)y * w;
++               for (unsigned x = 0; x < w; x++) {
++                  const uint8_t *c = cr0 + (size_t)x * 4;
++                  uint32_t a = (x < cw) ? ar[(size_t)x * ab] : 0xffu;
++                  if (xr10) {   // little-endian B 0-9, G 10-19, R 20-29, extended range: 384 = 0.0, 895 = 1.0
++                     uint32_t v = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
++                     int bb = (int)(v & 0x3ffu), gg = (int)((v >> 10) & 0x3ffu), rr = (int)((v >> 20) & 0x3ffu);
++                     bb = (bb - 384) * 255 / 510; gg = (gg - 384) * 255 / 510; rr = (rr - 384) * 255 / 510;
++                     bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb); gg = gg < 0 ? 0 : (gg > 255 ? 255 : gg); rr = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
++                     o[x] = (uint32_t)rr | ((uint32_t)gg << 8) | ((uint32_t)bb << 16) | (a << 24);
++                  } else
++                     o[x] = (uint32_t)c[2] | ((uint32_t)c[1] << 8) | ((uint32_t)c[0] << 16) | (a << 24);   // RGBA8 bytes: R, G, B, A
++               }
 +            }
++            char why[256] = { 0 };
++            const unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
++            if (rwa_texture_write(_tex, 0, 0, org, sz, px, (size_t)w * 4, why, sizeof(why)) != 0)
++               BG_LOG("IOSurface %d RGB8_444_2P refresh: %s\n", (int)IOSurfaceGetID(s), why);
++            free(px);
 +         }
-+         char why[256] = { 0 };
-+         const unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
-+         if (rwa_texture_write(_tex, 0, 0, org, sz, px, (size_t)w * 4, why, sizeof(why)) != 0)
-+            BG_LOG("IOSurface %d RGB8_444_2P refresh: %s\n", (int)IOSurfaceGetID(s), why);
-+         free(px);
++         IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, &seed);
++         return;
 +      }
-+      IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, &seed);
-+      return;
 +   }
 +   /* Loxy (3 Dec 2026, 964): converted to RGB here. The 27 Nov note assumed CoreAnimation applies its own colour matrix to
 +    * these; it does not (no image shader of its library converts YCbCr: on Apple's GPU the texture unit does), and the
@@ -1447,11 +2040,128 @@ index b3a614e..842345d 100644
 +   IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, &seed);
 +}
 +
++// Begonia 968: write a rendered RGBA8 shadow back into a biplanar 542 ('_RB4'/'444f') or YCbCr (500/502/503) IOSurface.
++// Without this, WidgetRenderer_Default / Photos / PosterBoard renders into format 542/500 shadows were discarded!
++- (void)yccWriteBack
++{
++   IOSurfaceRef s = (IOSurfaceRef)_surface;
++   if (IOSurfaceGetPlaneCount(s) < 2) return;
++   size_t yw = IOSurfaceGetWidthOfPlane(s, 0), yh = IOSurfaceGetHeightOfPlane(s, 0);
++   size_t cw = IOSurfaceGetWidthOfPlane(s, 1), ch = IOSurfaceGetHeightOfPlane(s, 1);
++   unsigned w = _shape.width < yw ? _shape.width : (unsigned)yw;
++   unsigned h = _shape.height < yh ? _shape.height : (unsigned)yh;
++   if (!w || !h || !cw || !ch) return;
++   uint32_t *rgba = malloc((size_t)w * h * 4);
++   if (!rgba) return;
++   char why[256] = { 0 };
++   const unsigned o[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
++   bg_lock();
++   int r = rwa_texture_read(_tex, 0, 0, o, sz, rgba, (size_t)w * 4, why, sizeof(why));
++   bg_unlock();
++   if (r != 0) { free(rgba); return; }
++   uint32_t seed = 0;
++   if (IOSurfaceLock(s, 0, &seed) != 0) { free(rgba); return; }
++   uint8_t *Y = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, 0);
++   uint8_t *C = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, 1);
++   size_t ys = IOSurfaceGetBytesPerRowOfPlane(s, 0), cs = IOSurfaceGetBytesPerRowOfPlane(s, 1);
++   size_t bpe0 = IOSurfaceGetBytesPerElementOfPlane(s, 0), bpe1 = IOSurfaceGetBytesPerElementOfPlane(s, 1);
++   OSType fcc = IOSurfaceGetPixelFormat(s);
++   if (Y && C) {
++      if (_ycc == 542 && bpe0 == 1 && bpe1 == 2 && fcc != 0x34343466u && fcc != 0x34343476u) {
++         // '_RB4': plane 0 = G, plane 1 = R, B
++         const size_t nband = (h + 15) / 16;
++         dispatch_apply(nband, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
++            const unsigned y0 = (unsigned)band * 16u, y1 = y0 + 16u < h ? y0 + 16u : h;
++            for (unsigned y = y0; y < y1; y++) {
++               const uint32_t *src = rgba + (size_t)y * w;
++               uint8_t *p0 = Y + (size_t)y * ys;
++               uint8_t *p1 = C + (size_t)(y < ch ? y : ch - 1) * cs;
++               for (unsigned x = 0; x < w; x++) {
++                  uint32_t px = src[x];
++                  p0[x] = (uint8_t)((px >> 8) & 0xffu);
++                  if (x < cw) {
++                     p1[x * 2] = (uint8_t)(px & 0xffu);
++                     p1[x * 2 + 1] = (uint8_t)((px >> 16) & 0xffu);
++                  }
++               }
++            }
++         });
++      } else if (_ycc == 542 && bpe0 >= 4) {
++         // 4-bpe BGRx + alpha plane
++         for (unsigned y = 0; y < h; y++) {
++            const uint32_t *src = rgba + (size_t)y * w;
++            uint8_t *dst0 = Y + (size_t)y * ys;
++            uint8_t *dst1 = C + (size_t)(y < ch ? y : ch - 1) * cs;
++            for (unsigned x = 0; x < w; x++) {
++               uint32_t px = src[x];
++               dst0[x * 4 + 0] = (uint8_t)((px >> 16) & 0xffu);
++               dst0[x * 4 + 1] = (uint8_t)((px >> 8) & 0xffu);
++               dst0[x * 4 + 2] = (uint8_t)(px & 0xffu);
++               dst0[x * 4 + 3] = 0xffu;
++               if (x < cw) dst1[x * (bpe1 ? bpe1 : 1)] = (uint8_t)((px >> 24) & 0xffu);
++            }
++         }
++      } else if (bpe0 == 1 && bpe1 == 2) {
++         // Biplanar YCbCr (420/422/444 full or video range)
++         const BOOL video = (fcc & 0xffu) == 'v';
++         const BOOL bt709 = yw >= 720;
++         const unsigned sx = (cw && cw * 2 <= yw + 1) ? 2 : 1;
++         const unsigned sy = (ch && ch * 2 <= yh + 1) ? 2 : 1;
++         const int yr_c = bt709 ? 871 : 1225, yg_c = bt709 ? 2929 : 2404, yb_c = bt709 ? 296 : 467;
++         const int br_c = bt709 ? -469 : -691, bg_c = bt709 ? -1579 : -1357, bb_c = 2048;
++         const int rr_c = 2048, rg_c = bt709 ? -1860 : -1715, rb_c = bt709 ? -188 : -333;
++         const size_t nband = (h + 15) / 16;
++         dispatch_apply(nband, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
++            const unsigned y0 = (unsigned)band * 16u, y1 = y0 + 16u < h ? y0 + 16u : h;
++            for (unsigned y = y0; y < y1; y++) {
++               const uint32_t *src = rgba + (size_t)y * w;
++               uint8_t *yr = Y + (size_t)y * ys;
++               for (unsigned x = 0; x < w; x++) {
++                  uint32_t px = src[x];
++                  int R = (int)(px & 0xffu), G = (int)((px >> 8) & 0xffu), B = (int)((px >> 16) & 0xffu);
++                  int yv = (yr_c * R + yg_c * G + yb_c * B) >> 12;
++                  if (video) yv = 16 + ((yv * 3518) >> 12);
++                  yr[x] = (uint8_t)(yv < 0 ? 0 : (yv > 255 ? 255 : yv));
++               }
++               if ((y % sy) == 0 && (y / sy) < ch) {
++                  uint8_t *cr = C + (size_t)(y / sy) * cs;
++                  const uint32_t *src2 = (sy == 2 && y + 1 < h) ? (rgba + (size_t)(y + 1) * w) : src;
++                  for (unsigned cx = 0; cx < cw && cx * sx < w; cx++) {
++                     unsigned x = cx * sx;
++                     uint32_t p00 = src[x];
++                     int R = (int)(p00 & 0xffu), G = (int)((p00 >> 8) & 0xffu), B = (int)((p00 >> 16) & 0xffu);
++                     if (sx == 2 || sy == 2) {
++                        uint32_t p01 = (sx == 2 && x + 1 < w) ? src[x + 1] : p00;
++                        uint32_t p10 = src2[x];
++                        uint32_t p11 = (sx == 2 && x + 1 < w) ? src2[x + 1] : p10;
++                        R = (R + (int)(p01 & 0xffu) + (int)(p10 & 0xffu) + (int)(p11 & 0xffu) + 2) >> 2;
++                        G = (G + (int)((p01 >> 8) & 0xffu) + (int)((p10 >> 8) & 0xffu) + (int)((p11 >> 8) & 0xffu) + 2) >> 2;
++                        B = (B + (int)((p01 >> 16) & 0xffu) + (int)((p10 >> 16) & 0xffu) + (int)((p11 >> 16) & 0xffu) + 2) >> 2;
++                     }
++                     int cb = (br_c * R + bg_c * G + bb_c * B) >> 12;
++                     int crv = (rr_c * R + rg_c * G + rb_c * B) >> 12;
++                     if (video) { cb = (cb * 3598) >> 12; crv = (crv * 3598) >> 12; }
++                     cb += 128; crv += 128;
++                     cr[cx * 2] = (uint8_t)(cb < 0 ? 0 : (cb > 255 ? 255 : cb));
++                     cr[cx * 2 + 1] = (uint8_t)(crv < 0 ? 0 : (crv > 255 ? 255 : crv));
++                  }
++               }
++            }
++         });
++      }
++   }
++   IOSurfaceUnlock(s, 0, &seed);
++   free(rgba);
++   _shadowSeed = IOSurfaceGetSeed(s);
++   _shadowFilled = YES;
++}
++
 +// After the GPU finished a pass that rendered into a shadow: its pixels back into the surface (a write unlock, so the seed
 +// moves and the kernel cleans the lines for whoever reads the surface next).
 +- (void)shadowWriteBack
 +{
-+   if (!_shadow || !_surface || !_tex || _ycc) return;
++   if (!_shadow || !_surface || !_tex) return;
++   if (_ycc) { [self yccWriteBack]; return; }
 +   IOSurfaceRef s = (IOSurfaceRef)_surface;
 +   uint32_t seed = 0;
 +   if (IOSurfaceLock(s, 0, &seed) != 0) return;
@@ -1542,31 +2252,102 @@ index b3a614e..842345d 100644
     // An IOSurface another process draws with the CPU (SpringBoard's status bar, the volume HUD): its new pixels may still sit in
     // CPU caches. The surface's seed moves at every write unlock, so the cache is cleaned whenever the seed differs from the one
     // last cleaned at (per surface ID: QuartzCore makes new texture objects for the same surface all the time). The import cache
-@@ -1675,16 +2411,42 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    // (one kernel clean per surface, ever) left those layers stale or missing until this.
+    if (_surface && _tex) {
+-      static NSMutableDictionary *seeds;
++      // Begonia 968: lock-light C hash table replaces NSMutableDictionary/NSNumber (~1000 ObjC allocs/frame).
++      enum { SEED_CAP = 4096 };
++      static struct { uint32_t id, seed; } stab[SEED_CAP];
++      static unsigned sused;
+       static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+-      NSNumber *key = @(IOSurfaceGetID((IOSurfaceRef)_surface));
++      uint32_t sid = (uint32_t)IOSurfaceGetID((IOSurfaceRef)_surface);
+       uint32_t seed = IOSurfaceGetSeed((IOSurfaceRef)_surface);
+-      os_unfair_lock_lock(&lk);
+-      if (!seeds) seeds = [[NSMutableDictionary alloc] init];
+-      NSNumber *was = seeds[key];
+-      BOOL changed = !was || [was unsignedIntValue] != seed;
+-      if (changed) seeds[key] = @(seed);
+-      if ([seeds count] > 4096) [seeds removeAllObjects];
+-      os_unfair_lock_unlock(&lk);
++      BOOL changed = YES;
++      if (sid != 0) {
++         os_unfair_lock_lock(&lk);
++         if (sused > (SEED_CAP * 3) / 4) { memset(stab, 0, sizeof(stab)); sused = 0; }
++         uint32_t h = (sid * 2654435761u) & (SEED_CAP - 1);
++         for (unsigned probe = 0; probe < SEED_CAP; probe++) {
++            uint32_t slot = (h + probe) & (SEED_CAP - 1);
++            if (stab[slot].id == sid) {
++               changed = stab[slot].seed != seed;
++               stab[slot].seed = seed;
++               break;
++            }
++            if (stab[slot].id == 0) {
++               stab[slot].id = sid;
++               stab[slot].seed = seed;
++               sused++;
++               changed = YES;
++               break;
++            }
++         }
++         os_unfair_lock_unlock(&lk);
++      }
+       if (changed) rwa_texture_flush_surface(_tex);
+    }
+    return [self rwaTexture];
+ }
  
++// Fast 64-bit content hash for _ncBytes / _linSrc dirty detection (runs at >8 GB/s on ARM64, avoids Panfrost
++// transfer_map GPU stalls and redundant CPU retiling on unchanged CoreAnimation textures every commit).
++static uint64_t
++bg_fast_hash(const uint8_t *p, size_t n)
++{
++   uint64_t h0 = 0xcbf29ce484222325ull ^ (uint64_t)n;
++   uint64_t h1 = 0x9e3779b97f4a7c15ull;
++   size_t i = 0;
++   for (; i + 16 <= n; i += 16) {
++      uint64_t a, b;
++      memcpy(&a, p + i, 8);
++      memcpy(&b, p + i + 8, 8);
++      h0 = (h0 ^ a) * 0x100000001b3ull;
++      h1 = (h1 ^ b) * 0x9e3779b97f4a7c15ull;
++   }
++   for (; i + 8 <= n; i += 8) {
++      uint64_t a;
++      memcpy(&a, p + i, 8);
++      h0 = (h0 ^ a) * 0x100000001b3ull;
++   }
++   for (; i < n; i++)
++      h0 = (h0 ^ p[i]) * 0x100000001b3ull;
++   h0 ^= h1 ^ (h1 >> 33);
++   h0 *= 0xff51afd7ed558ccdull;
++   return h0 ^ (h0 >> 33);
++}
++
  - (struct rwa_texture *)rwaTexture
  {
 -   if (_ncBytes && _tex) {
 +   if (_shadow) {   // an attachment that loads what the surface holds: the shadow first takes the surface's bytes
-+      bg_lock();
-+      struct rwa_texture *t = [self rwaTextureSampledLocked];
-+      bg_unlock();
-+      return t;
-+   }
-+   if (_ncBytes && _tex && !_ncDone && (!bg_replaying || _ncGen != bg_replay_gen)) {
-+      _ncGen = bg_replay_gen;
-+      bg_st_texup++;
-+      bg_st_texbytes += _ncLength;
        bg_lock();
-       char why[256] = { 0 };
-       const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
+-      char why[256] = { 0 };
+-      const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
 -      if (rwa_texture_write(_tex, 0, 0, o, sz, (const uint8_t *)_ncBytes, (unsigned)(_ncLength / (_shape.height ? _shape.height : 1)),
 -                            why, sizeof(why)) != 0)
-+      /*
-+       * Loxy (26 Nov 2026): rows of BLOCKS. An ASTC image (wallpapers, app snapshots: a file mapping, so its length is
-+       * rounded up to a page) is block rows packed tightly; length / texel rows gave 1085 bytes for 1080 texels of
-+       * ASTC 4x4 (which need 4320) and every such image was refused. Such an image does not change: uploaded once.
-+       */
+-         BG_LOG("no-copy texture refresh: %s\n", why);
++      struct rwa_texture *t = [self rwaTextureSampledLocked];
+       bg_unlock();
++      return t;
+    }
+-   if (_linSrc && _tex) {
+-      bg_lock();
+-      char why[256] = { 0 };
+-      const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
+-      if (rwa_texture_write(_tex, 0, 0, o, sz, (const uint8_t *)[(BGMTLBuffer *)_linSrc contents] + _linOff, (unsigned)_linBpr,
+-                            why, sizeof(why)) != 0)
+-         BG_LOG("linear texture refresh: %s\n", why);
+-      bg_unlock();
++   if (_ncBytes && _tex && !_ncDone && (!bg_replaying || _ncGen != bg_replay_gen)) {
++      _ncGen = bg_replay_gen;
 +      unsigned bw = 1, bh = 1, bb = bg_block_bytes(_shape.pixel_format, &bw, &bh);
 +      size_t rows = bb ? (_shape.height + bh - 1) / bh : (_shape.height ? _shape.height : 1);
 +      size_t tight = bb ? (size_t)((_shape.width + bw - 1) / bw) * bb : 0;
@@ -1574,22 +2355,62 @@ index b3a614e..842345d 100644
 +      if (bb && (uint64_t)tight * rows > _ncLength) {
 +         BG_LOG("no-copy texture refresh: %lu bytes hold less than %zu rows of %zu\n", (unsigned long)_ncLength, rows, tight);
 +         _ncDone = YES;
-+      } else if (rwa_texture_write(_tex, 0, 0, o, sz, (const uint8_t *)_ncBytes, stride, why, sizeof(why)) != 0) {
-          BG_LOG("no-copy texture refresh: %s\n", why);
-+      } else if (bb) {
-+         _ncDone = YES;
++      } else if (stride > 0 && _ncLength > 0 && (uint64_t)stride * rows <= _ncLength) {
++         uint64_t h = bb ? 0 : bg_fast_hash((const uint8_t *)_ncBytes, (size_t)_ncLength);
++         if (bb || !_ncHasHash || h != _ncHash) {
++            bg_st_texup++;
++            bg_st_texbytes += _ncLength;
++            bg_lock();
++            char why[256] = { 0 };
++            const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
++            if (rwa_texture_write(_tex, 0, 0, o, sz, (const uint8_t *)_ncBytes, stride, why, sizeof(why)) != 0) {
++               BG_LOG("no-copy texture refresh: %s\n", why);
++            } else if (bb) {
++               _ncDone = YES;
++            } else {
++               _ncHash = h;
++               _ncHasHash = YES;
++            }
++            bg_unlock();
++         }
 +      }
-       bg_unlock();
-    }
--   if (_linSrc && _tex) {
++   }
 +   if (_linSrc && _tex && (!bg_replaying || _linGen != bg_replay_gen)) {
 +      _linGen = bg_replay_gen;
-+      bg_st_texup++;
-+      bg_st_texbytes += (uint64_t)_linBpr * _shape.height;
-       bg_lock();
-       char why[256] = { 0 };
-       const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
-@@ -1771,6 +2533,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
++      const uint8_t *base = (const uint8_t *)[(BGMTLBuffer *)_linSrc contents];
++      NSUInteger blen = [(BGMTLBuffer *)_linSrc length];
++      uint64_t need = (uint64_t)_linBpr * _shape.height;
++      if (base && _linBpr && _linOff < blen && need > 0) {
++         size_t avail = (size_t)(blen - _linOff);
++         size_t hlen = need <= avail ? (size_t)need : avail;
++         uint64_t h = bg_fast_hash(base + _linOff, hlen);
++         if (!_linHasHash || h != _linHash) {
++            bg_st_texup++;
++            bg_st_texbytes += need;
++            bg_lock();
++            char why[256] = { 0 };
++            const unsigned o[3] = { 0, 0, 0 }, sz[3] = { _shape.width, _shape.height, 1 };
++            if (rwa_texture_write(_tex, 0, 0, o, sz, base + _linOff, (unsigned)_linBpr, why, sizeof(why)) != 0)
++               BG_LOG("linear texture refresh: %s\n", why);
++            else {
++               _linHash = h;
++               _linHasHash = YES;
++            }
++            bg_unlock();
++         }
++      }
+    }
+    return _tex;
+ }
+@@ -1732,6 +2719,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    unsigned o[3] = { (unsigned)r.origin.x, (unsigned)r.origin.y, (unsigned)r.origin.z };
+    unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
+    char why[256] = { 0 };
++   _ncHasHash = NO; _linHasHash = NO;
+    bg_lock();
+    if (rwa_texture_write(_tex, (unsigned)level, (unsigned)slice, o, sz, bytes, bpr, why, sizeof(why)) != 0) BG_LOG("replaceRegion: %s\n", why);
+    bg_unlock();
+@@ -1771,6 +2759,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -1598,7 +2419,49 @@ index b3a614e..842345d 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1897,16 +2661,37 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1838,6 +2828,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+       MTLRenderPassColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
+       if (!a || ![a texture]) continue;
+       _color[i] = [[a texture] retain];
++      _color_level[i] = (unsigned)[a level];
++      _color_slice[i] = (unsigned)[a slice];
+       _ncolor = i + 1;
+       if ([a loadAction] == MTLLoadActionClear) {
+          MTLClearColor c = [a clearColor];
+@@ -1855,11 +2847,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
+    if (da && [da texture]) {
+       _depth = [[da texture] retain];
++      _depth_level = (unsigned)[da level];
++      _depth_slice = (unsigned)[da slice];
+       if ([da loadAction] == MTLLoadActionClear) { _clear_depth_v = (float)[da clearDepth]; _clear_depth_pending = YES; }
+    }
+    MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+    if (sa && [sa texture]) {
+-      if (!_depth) _depth = [[sa texture] retain];
++      if (!_depth) {
++         _depth = [[sa texture] retain];
++         _depth_level = (unsigned)[sa level];
++         _depth_slice = (unsigned)[sa slice];
++      }
+       if ([sa loadAction] == MTLLoadActionClear) { _clear_stencil_v = (unsigned)[sa clearStencil]; _clear_stencil_pending = YES; }
+    }
+    // The pass's clears happen HERE, at the start of the pass, as one piece of work of their own -- not inside the first draw. A pass that
+@@ -1868,7 +2866,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+       BGWork *w = [[[BGWork alloc] init] autorelease];
+       w->kind = BG_WORK_CLEAR;
+       w->color_count = _ncolor;
+-      for (unsigned i = 0; i < _ncolor; i++) w->color[i] = [_color[i] retain];
++      for (unsigned i = 0; i < _ncolor; i++) {
++         w->color[i] = [_color[i] retain];
++         w->color_level[i] = _color_level[i];
++         w->color_slice[i] = _color_slice[i];
++      }
++      w->depth_level = _depth_level; w->depth_slice = _depth_slice;
+       w->clear_mask = _clear_mask;
+       memcpy(w->clear_vals, _clear_vals, sizeof(_clear_vals));
+       w->depth = [_depth retain];
+@@ -1897,19 +2900,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -1636,7 +2499,14 @@ index b3a614e..842345d 100644
  - (void)setViewport:(MTLViewport)v
  {
     BG_TRACE("setViewport %g %g %g %g z %g..%g\n", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-@@ -1951,8 +2736,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
++   _viewport[0] = (float)v.originX; _viewport[1] = (float)v.originY;
++   _viewport[2] = (float)v.width;   _viewport[3] = (float)v.height;
++   _viewport[4] = (float)v.znear;   _viewport[5] = (float)v.zfar;
++   _have_viewport = YES;
+    _range[0] = (float)v.znear; _range[1] = (float)v.zfar; _have_range = YES;
+ }
+ - (void)setDepthStencilState:(id)state { BG_TRACE("setDepthStencilState %p\n", state); [_depth_state release]; _depth_state = [state retain]; }
+@@ -1951,8 +2979,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
@@ -1789,6 +2659,27 @@ index b3a614e..842345d 100644
     w->render = [_pipeline retain];
     w->vcount = _vhigh > _fhigh ? _vhigh : _fhigh;
     w->count = _fhigh;
+@@ -1973,13 +3145,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+       BG_LOG("draw: texture slot %u was not bound; a zero texture stands in\n", idx);
+    }
+    w->color_count = _ncolor;
+-   for (unsigned i = 0; i < _ncolor; i++) w->color[i] = [_color[i] retain];
++   for (unsigned i = 0; i < _ncolor; i++) {
++      w->color[i] = [_color[i] retain];
++      w->color_level[i] = _color_level[i];
++      w->color_slice[i] = _color_slice[i];
++   }
+    w->depth = [_depth retain]; w->depth_state = [_depth_state retain];
++   w->depth_level = _depth_level; w->depth_slice = _depth_slice;
+    if (_clear_depth_pending) { w->clear_depth_set = YES; w->clear_depth = _clear_depth_v; _clear_depth_pending = NO; }
+    if (_clear_stencil_pending) { w->clear_stencil_set = YES; w->clear_stencil = _clear_stencil_v; _clear_stencil_pending = NO; }
+    w->stencil_ref[0] = _stencil_ref[0]; w->stencil_ref[1] = _stencil_ref[1];
+    if (_have_scissor) { w->have_scissor = YES; memcpy(w->scissor, _scissor, sizeof(_scissor)); }
+    if (_have_range) { w->have_range = YES; w->depth_range[0] = _range[0]; w->depth_range[1] = _range[1]; }
++   if (_have_viewport) { w->have_viewport = YES; memcpy(w->viewport, _viewport, sizeof(_viewport)); }
+    w->primitive = prim; w->vstart = start; w->vcount_verts = count; w->instances = inst; w->base_instance = bi;
+    w->index_buffer = [ib retain]; w->index_type = it; w->index_offset = io; w->base_vertex = bv;
+    [_cb bgRecord:w];
 diff --git a/test/bg_render.metal b/test/bg_render.metal
 index 4c7d2f6..c133c4c 100644
 --- a/test/bg_render.metal
