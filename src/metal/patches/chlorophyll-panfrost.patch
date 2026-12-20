@@ -984,12 +984,14 @@ index 943d9ac..3937144 100644
        setenv("CA_DISABLE_DIRTY_REGIONS", "1", 1);
        ilog("backboardd: CA_DISABLE_DIRTY_REGIONS=1");
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
-index d36d906..fd21860 100644
+index d36d906..b063e39 100644
 --- a/plugin/chlorophyll_plugin.m
 +++ b/plugin/chlorophyll_plugin.m
-@@ -25,6 +25,23 @@
+@@ -24,7 +24,71 @@
+ #include "../src/bgmtl.m"
  #include <mach-o/dyld.h>
  #include <os/log.h>
++#include <objc/runtime.h>
  
 +/*
 + * Loxy (1 Dec 2026, 955): each decision also as a line in /private/var/tmp/bgmtl-chl.log (where the process may write it;
@@ -1008,10 +1010,73 @@ index d36d906..fd21860 100644
 +      close(fd);
 +   }
 +}
++
++/*
++ * Begonia 968c: native 1080x2340 @3x canvas has nativeScale=3.0 whereas SystemStatusUI's
++ * STUIStatusBarVisualProvider_Split1080 / _Split1080_Wide expect referenceScreenScale=2.88
++ * (iPhone 12/13 mini downscaled 1125x2436 -> 1080x2340) with eps=0.0001 on notchSize scaling.
++ * That makes +[STUIStatusBarVisualProvider_iOS visualProviderSubclassForScreen:visualProviderInfo:]
++ * return Nil and triggers STUIStatusBarVisualProvider_Fallback (the red "rdar:45025538" bar).
++ * When the stock matcher returns Nil, return STUIStatusBarVisualProvider_Split1080_Wide
++ * (narrow notch, wide left/right ears fitting Begonia's 360 pt canvas and waterdrop notch).
++ */
++static Class g_bg_stui_ios_cls;
++static Class (*g_orig_stui_ios_vp)(id, SEL, id, id);
++static int g_bg_stui_hooked;
++static int g_bg_stui_logged;
++
++static Class
++bg_stui_ios_vp(id self, SEL _cmd, id screen, id info)
++{
++   Class c = g_orig_stui_ios_vp ? g_orig_stui_ios_vp(self, _cmd, screen, info) : Nil;
++   if (!c && self == (id)g_bg_stui_ios_cls) {
++      c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080_Wide");
++      if (!c) c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080");
++      if (c && !g_bg_stui_logged) {
++         g_bg_stui_logged = 1;
++         chl_filelog("stui fallback -> Split1080_Wide");
++      }
++   }
++   return c;
++}
++
++static void
++bg_install_statusbar_hook(void)
++{
++   if (g_bg_stui_hooked) return;
++   struct stat st;
++   if (stat("/private/var/tmp/bgmtl.nostatusbar", &st) == 0) { g_bg_stui_hooked = 1; return; }
++   Class cls = NSClassFromString(@"STUIStatusBarVisualProvider_iOS");
++   if (!cls) return;
++   SEL sel = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
++   Method m = class_getClassMethod(cls, sel);
++   if (!m) { g_bg_stui_hooked = 1; return; }
++   g_bg_stui_ios_cls = cls;
++   g_orig_stui_ios_vp = (Class (*)(id, SEL, id, id))method_setImplementation(m, (IMP)bg_stui_ios_vp);
++   g_bg_stui_hooked = 1;
++   chl_filelog("stui iOS visualProvider hooked");
++}
  static os_log_t
  chl_log(void)
  {
-@@ -100,6 +117,7 @@ chl_refusal(unsigned *minor)
+@@ -89,6 +153,11 @@ chl_refusal(unsigned *minor)
+ }
+ 
+ @implementation CHLDevice
+++ (void)load
++{
++   bg_install_statusbar_hook();
++}
++
+ /*
+  * Refused here, before an object exists: Metal does [[class alloc] initWithAcceleratorPort:], and an object released
+  * before _MTLDevice's -init ran crashes in its -dealloc (dispatch_release(NULL); backboardd crash-looped, 2026-10-24).
+@@ -96,10 +165,12 @@ chl_refusal(unsigned *minor)
+  */
+ + (instancetype)allocWithZone:(struct _NSZone *)zone
+ {
++   bg_install_statusbar_hook();
+    unsigned minor = 0;
     const char *why = chl_refusal(&minor);
     if (why) {
        os_log(chl_log(), "%{public}s[%d]: no device: %{public}s", getprogname() ? getprogname() : "?", getpid(), why);
@@ -1019,7 +1084,7 @@ index d36d906..fd21860 100644
        return nil;
     }
     return [super allocWithZone:zone];
-@@ -116,6 +134,7 @@ chl_refusal(unsigned *minor)
+@@ -116,6 +187,7 @@ chl_refusal(unsigned *minor)
     self = [super initWithAcceleratorPort:port];
     if (self && ![self rwa]) {
        os_log(chl_log(), "%{public}s[%d]: no device: the GPU user client could not be opened (sandbox?)", name, getpid());
@@ -1027,7 +1092,7 @@ index d36d906..fd21860 100644
        [self release];   /* fully initialized here: BGMTLDevice's own teardown, as bgmtl_create_device does */
        return nil;
     }
-@@ -135,7 +154,16 @@ chl_refusal(unsigned *minor)
+@@ -135,7 +207,16 @@ chl_refusal(unsigned *minor)
         * Off: those images are decoded and uploaded as ordinary textures.
         */
        setenv("CA_USE_CGTEXTUREDATA", "0", 0);
