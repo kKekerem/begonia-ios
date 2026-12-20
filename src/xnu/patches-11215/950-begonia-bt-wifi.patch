@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,1664 @@
+@@ -0,0 +1,1685 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -261,6 +261,7 @@ new file mode 100644
 +
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 +extern kern_return_t thread_terminate(thread_t);
 +extern vnode_t rootvnode;
 +
@@ -369,8 +370,11 @@ new file mode 100644
 +#define MT6359_VCN33_1_ANA_CON0 0x1F98u         /* VOSEL [11:8]: 0xD = 3.3V */
 +#define MT6359_VCN33_2_ANA_CON0 0x1F9Cu         /* VOSEL [11:8]: 0x9 = 2.8V, 0xD = 3.3V */
 +
-+/* EMI & ATF SMC */
++/* EMI & ATF SMC: MT6785 hardware reserved holes (16 MiB aligned, < 3 GiB, verified in begonia /proc/iomem & mt6785.dts) */
++#define CONSYS_EMI_PA           0xab000000ull   /* consys-reserve-memory: 0xab000000..0xab3fffff (4 MiB) */
 +#define CONSYS_EMI_SIZE         0x00400000u     /* 4 MiB */
++#define CONSYS_WIFI_DMA_PA      0xbc000000ull   /* wifi-reserve-memory:   0xbc000000..0xbc2fffff (3 MiB) */
++#define CONSYS_WIFI_DMA_SIZE    0x00300000u     /* 3 MiB */
 +#define CONSYS_EMI_COREDUMP_OFF 0x00068000u
 +#define CONSYS_EMI_BT_BTIME     0x00068300u
 +#define CONSYS_EMI_WIFI_BTIME   0x00068310u
@@ -379,6 +383,7 @@ new file mode 100644
 +#define CONSYS_IP_VER_EXPECTED  0x10020600u
 +#define MTK_SIP_EMIMPU_SET      0xC2000262u
 +#define CONSYS_MPU_REGION       27u
++#define CONSYS_WIFI_MPU_REGION  18u
 +
 +/* STP task indices */
 +#define STP_TASK_BT             0u
@@ -1050,39 +1055,38 @@ new file mode 100644
 +static bool
 +consys_power_on(void)
 +{
-+	/* 1. Allocate 4 MiB physically contiguous, TRUE 64 KiB aligned EMI region.
-+	 * Note: kmem_alloc_contig alignment mask on 16 KiB pages does not guarantee 64 KiB PA alignment,
-+	 * so allocate +64 KiB and round PA up to a 64 KiB boundary so EMI MPU granules NEVER overlap
-+	 * any adjacent XNU/Mali page! */
++	/* 1. Map MT6785's hardware 4 MiB CONNSYS EMI hole at 0xab000000 (16 MiB aligned, < 3 GiB,
++	 * matching mt6785.dts consys-reserve-memory & live /proc/iomem). XNU RAM starts at 0x101004000
++	 * (> 4 GiB), which CONNSYS's 32-bit EMI remap/MPU window cannot address — causing WMT_RESET
++	 * to jump into unreachable EMI! Mapped write-combining (uncached) like Linux ioremap_nocache. */
 +	if (cs.emi_kva == 0) {
-+		vm_offset_t raw_kva = 0;
-+		kern_return_t kr = kmem_alloc_contig(kernel_map, &raw_kva, CONSYS_EMI_SIZE + 0x10000u,
-+		    0, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
-+		if (kr != KERN_SUCCESS || raw_kva == 0) {
-+			printf("BEGONIA BT: failed to allocate 4 MiB CONNSYS EMI (%d)\n", kr);
++		cs.emi_pa = CONSYS_EMI_PA;
++		cs.emi_kva = ml_io_map_wcomb((vm_offset_t)cs.emi_pa, CONSYS_EMI_SIZE);
++		if (cs.emi_kva == 0) {
++			printf("BEGONIA BT: failed to map 4 MiB CONNSYS EMI at %#llx\n",
++			    (unsigned long long)cs.emi_pa);
 +			return false;
 +		}
-+		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)raw_kva);
-+		uint64_t raw_pa = ptoa_64(pn);
-+		uint64_t aligned_pa = (raw_pa + 0xffffull) & ~0xffffull;
-+		uint64_t pad = aligned_pa - raw_pa;
-+		cs.emi_kva = raw_kva + (vm_offset_t)pad;
-+		cs.emi_pa  = aligned_pa;
-+		cs_dcache_clean(cs.emi_kva, CONSYS_EMI_SIZE);
-+		printf("BEGONIA BT: EMI buffer pa=%#llx (raw=%#llx) size=%#x\n",
-+		    (unsigned long long)cs.emi_pa, (unsigned long long)raw_pa, CONSYS_EMI_SIZE);
++		printf("BEGONIA BT: EMI buffer mapped pa=%#llx kva=%#lx size=%#x (wcomb)\n",
++		    (unsigned long long)cs.emi_pa, (unsigned long)cs.emi_kva, CONSYS_EMI_SIZE);
 +	}
++	bzero((void *)cs.emi_kva, CONSYS_EMI_SIZE);
++	__asm__ volatile("dsb sy" ::: "memory");
 +
-+	/* 2. Configure EMI MPU region 27 with NO_PROTECTION (0) for all domains (no lock bit):
-+	 * grants CONNSYS (D2) + AP (D0) full R/W access without ever blocking Mali GPU (D4/D6)
-+	 * or display DMA on adjacent granules. */
-+	uint32_t mpu_start = (uint32_t)(cs.emi_pa >> 16) | (CONSYS_MPU_REGION << 24);
-+	uint32_t mpu_end1  = (uint32_t)((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) | (1u << 24);
-+	uint32_t mpu_end0  = (uint32_t)((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) | (0u << 24);
++	/* 2. Configure EMI MPU region 27 (CONNSYS EMI 0xab000000..0xab3fffff) and region 18
++	 * (Wi-Fi WPDMA reserve 0xbc000000..0xbc2fffff) with NO_PROTECTION (0), unlocked. */
++	uint32_t mpu_start = (uint32_t)((cs.emi_pa >> 16) & 0xFFFFu) | (CONSYS_MPU_REGION << 24);
++	uint32_t mpu_end1  = (uint32_t)(((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) & 0xFFFFu) | (1u << 24);
++	uint32_t mpu_end0  = (uint32_t)(((cs.emi_pa + CONSYS_EMI_SIZE - 1u) >> 16) & 0xFFFFu) | (0u << 24);
 +	int64_t r1 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end1, 0x00000000u, 0);
 +	int64_t r0 = mtk_smc(MTK_SIP_EMIMPU_SET, mpu_start, mpu_end0, 0x00000000u, 0);
-+	printf("BEGONIA BT: EMI MPU region %u (open) SMC -> %lld / %lld\n", CONSYS_MPU_REGION,
-+	    (long long)r1, (long long)r0);
++	uint32_t wmpu_s = (uint32_t)((CONSYS_WIFI_DMA_PA >> 16) & 0xFFFFu) | (CONSYS_WIFI_MPU_REGION << 24);
++	uint32_t wmpu_e1 = (uint32_t)(((CONSYS_WIFI_DMA_PA + CONSYS_WIFI_DMA_SIZE - 1u) >> 16) & 0xFFFFu) | (1u << 24);
++	uint32_t wmpu_e0 = (uint32_t)(((CONSYS_WIFI_DMA_PA + CONSYS_WIFI_DMA_SIZE - 1u) >> 16) & 0xFFFFu) | (0u << 24);
++	int64_t wr1 = mtk_smc(MTK_SIP_EMIMPU_SET, wmpu_s, wmpu_e1, 0x00000000u, 0);
++	int64_t wr0 = mtk_smc(MTK_SIP_EMIMPU_SET, wmpu_s, wmpu_e0, 0x00000000u, 0);
++	printf("BEGONIA BT: EMI MPU r%u=%lld/%lld r%u=%lld/%lld\n", CONSYS_MPU_REGION,
++	    (long long)r1, (long long)r0, CONSYS_WIFI_MPU_REGION, (long long)wr1, (long long)wr0);
 +
 +	/* 3. Program CONNSYS EMI and PERISYS remap registers */
 +	rmw32(cs.infra, INFRA_EMI_MAPPING, 0xFFFFFu, (uint32_t)((cs.emi_pa >> 16) & 0xFFFFFu));
@@ -1172,11 +1176,13 @@ new file mode 100644
 +		return false;
 +	}
 +
-+	/* 11. Preload RAM firmwares into CONNSYS EMI (MCU, BT, Wi-Fi) */
++	/* 11. Preload RAM firmwares into CONNSYS EMI (MCU, BT, Wi-Fi).
++	 * Android on begonia loads soc1_0_ram_bt_1a_1_hdr.bin (newer 2023 build) when present. */
 +	if (!consys_load_emi_fw("soc1_0_ram_mcu_2a_1_hdr.bin", 0x000000u, CONSYS_EMI_MCU_BTIME)) {
 +		return false;
 +	}
-+	if (!consys_load_emi_fw("soc1_0_ram_bt_2a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME)) {
++	if (!consys_load_emi_fw("soc1_0_ram_bt_1a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME) &&
++	    !consys_load_emi_fw("soc1_0_ram_bt_2a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME)) {
 +		return false;
 +	}
 +	/* Wi-Fi RAM image is optional for BT-only bring-up */
@@ -1259,9 +1265,18 @@ new file mode 100644
 +	pda_hdr[2] = (uint8_t)((pda_total >> 16) & 0xffu);
 +	pda_hdr[3] = (uint8_t)((pda_total >> 24) & 0xffu);
 +
++	/* Send PDA header + body in 1000-byte fragments (matching Android DEFAULT_PATCH_FRAG_SIZE) */
++	bool ok = false;
 +	lck_mtx_lock(&cs_io_lock);
-+	bool ok = btif_tx_raw(pda_hdr, sizeof(pda_hdr)) && btif_tx_raw(body, psize);
++	ok = btif_tx_raw(pda_hdr, sizeof(pda_hdr));
++	for (size_t off = 0; ok && off < psize; ) {
++		size_t frag = MIN((size_t)1000u, psize - off);
++		ok = btif_tx_raw(body + off, frag);
++		btif_rx_drain();
++		off += frag;
++	}
 +	lck_mtx_unlock(&cs_io_lock);
++	cs_sleep_ms(5);
 +
 +	/* Record patch buildtime in EMI */
 +	memcpy((void *)(cs.emi_kva + CONSYS_EMI_PATCH_BTIME), buf, 16u);
@@ -1307,7 +1322,10 @@ new file mode 100644
 +	elen = sizeof(evt);
 +	if (!wmt_cmd("RESET", wmt_rst, sizeof(wmt_rst), evt, &elen, 3000) ||
 +	    elen < 5 || evt[4] != 0x00) {
-+		printf("BEGONIA BT: WMT_RESET failed (elen=%zu st=%#x)\n", elen, elen >= 5 ? evt[4] : 0xffu);
++		printf("BEGONIA BT: WMT_RESET failed (elen=%zu st=%#x 2600=%#x 216c=%#x cpupcr=%#x)\n",
++		    elen, elen >= 5 ? evt[4] : 0xffu,
++		    rd32(cs.mcu, CONN_MCU_VER_READY), rd32(cs.mcu, 0x16cu),
++		    rd32(cs.hif_on, CONN_HIF_ON_CPUPCR));
 +		return false;
 +	}
 +
@@ -1601,6 +1619,8 @@ new file mode 100644
 +		}
 +		cs_sleep_ms(1);
 +	}
++	/* Clear FW-own interrupt bit (WPDMA_FW_CLR_OWN_INT) just like gen4m halSetDriverOwn */
++	wr32(cs.pdma, WPDMA_INT_STA, 0xFFFFFFFFu);
 +	uint32_t sys_rev = rd32(cs.pdma, CONN_HIF_SYS_REV);
 +	printf("BEGONIA WIFI: WFSYS driver-own=%d LPCTL=%#x HIF_SYS_REV=%#x\n",
 +	    own ? 1 : 0, rd32(cs.hif_on, CONN_HIF_ON_LPCTL), sys_rev);
@@ -1629,15 +1649,16 @@ new file mode 100644
 +	const struct connac_tailer_region *tr =
 +	    (const struct connac_tailer_region *)(fw + fw_len - sizeof(*tc) - (size_t)nreg * sizeof(*tr));
 +
-+	/* 3. Set up WPDMA TX Ring 3 (FWDL) + RX Ring 1 (EVT) */
-+	vm_offset_t dma_kva = 0;
-+	if (kmem_alloc_contig(kernel_map, &dma_kva, PAGE_SIZE * 2u, PAGE_MASK, 0, 0,
-+	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-+		printf("BEGONIA WIFI: WPDMA ring alloc failed\n");
++	/* 3. Set up WPDMA TX Ring 3 (FWDL) + RX Ring 1 (EVT) in MT6785's wifi-reserve-memory (0xbc000000, < 3 GiB) */
++	uint64_t dma_pa = CONSYS_WIFI_DMA_PA;
++	vm_offset_t dma_kva = ml_io_map_wcomb((vm_offset_t)dma_pa, 0x10000u);
++	if (dma_kva == 0) {
++		printf("BEGONIA WIFI: WPDMA ring map failed at %#llx\n", (unsigned long long)dma_pa);
 +		cs_fw_free(fw, fw_len);
 +		return;
 +	}
-+	uint64_t dma_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)dma_kva));
++	bzero((void *)dma_kva, 0x10000u);
++	__asm__ volatile("dsb sy" ::: "memory");
 +
 +	/* Layout inside 32 KiB DMA buffer: TX3 @0, RX1 @0x100, TX pkt @0x1000 (6K), RX buf @0x3000 (2K) */
 +	struct wpdma_txd *tx3 = (struct wpdma_txd *)(dma_kva + 0x000u);

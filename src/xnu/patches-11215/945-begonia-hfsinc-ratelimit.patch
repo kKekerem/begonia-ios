@@ -1,19 +1,21 @@
-# begonia 968: rate-limit SWEET HFSINC console prints (0155) so background daemons do not flood USB serial 50x/s.
+# begonia 968c: rate-limit SWEET HFSINC & hfs_mark_inconsistent spam so background daemons do not flood USB serial 50x/s.
 diff --git a/bsd/sweet_hfs/core/hfs.h b/bsd/sweet_hfs/core/hfs.h
 --- a/bsd/sweet_hfs/core/hfs.h
 +++ b/bsd/sweet_hfs/core/hfs.h
-@@ -906,9 +906,13 @@ void hfs_mark_inconsistent(struct hfsmount *hfsmp,
+@@ -906,9 +906,14 @@ void hfs_mark_inconsistent(struct hfsmount *hfsmp,
  						   hfs_inconsistency_reason_t reason);
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  /* 0155: report which call site flags the volume corrupt (file:line, pid, reason) */
-+/* begonia 968: rate-limit logging to first 5 + every 256th call so serial/USB is not flooded */
++/* begonia 968c: rate-limit both SWEET HFSINC and redundant hfs_mark_inconsistent console spam */
  #define hfs_mark_inconsistent(h, r) ({ \
 -	printf("SWEET HFSINC %s:%d pid %d reason %d\n", __FILE__, __LINE__, proc_selfpid(), (int)(r)); \
+-	hfs_mark_inconsistent((h), (r)); \
 +	static unsigned int _hfsinc_cnt; \
 +	unsigned int _c = ++_hfsinc_cnt; \
-+	if (_c <= 5u || (_c & 255u) == 0u) \
++	if (_c <= 5u || (_c & 255u) == 0u) { \
 +		printf("SWEET HFSINC %s:%d pid %d reason %d (x%u)\n", __FILE__, __LINE__, proc_selfpid(), (int)(r), _c); \
- 	hfs_mark_inconsistent((h), (r)); \
++		hfs_mark_inconsistent((h), (r)); \
++	} \
  })
  #endif
  
