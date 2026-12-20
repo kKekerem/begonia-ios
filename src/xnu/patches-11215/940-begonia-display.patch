@@ -164,7 +164,7 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
  #include <machine/machine_routines.h>
  #include <vm/pmap.h>
  #include <vm/vm_kern.h>
-@@ -199,6 +200,8 @@ static LCK_MTX_DECLARE(mali_mtx, &mali_grp);
+@@ -199,9 +200,11 @@ static LCK_MTX_DECLARE(mali_mtx, &mali_grp);
  static uint32_t g_stage, g_gpu_id, g_shader_mask, g_tiler_mask, g_l2_mask, g_js_mask, g_va_bits, g_freq_khz;
  static uint32_t g_clients, g_buffers, g_submits, g_faults, g_resets;
  static uint64_t g_seq, g_done_seq;
@@ -173,6 +173,28 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
  static bool g_started, g_ready, g_lost;
  static uint32_t g_exp_mask, g_exp_adapt, g_exp_step, g_exp_step_faults, g_dumps;
  static uint32_t g_exp_done_logged = ~0u, g_lost_faults = MALI_LOST_FAULTS;
+ static uint32_t g_slot_done[2], g_slot_max_ms[2];
+-static uint32_t g_job_timeout_ms = MALI_JOB_TIMEOUT_MS, g_req_mhz;
++static uint32_t g_job_timeout_ms = MALI_JOB_TIMEOUT_MS, g_req_mhz = 600u;
+ static bool g_chain_flag[2];
+@@ -620,7 +623,7 @@ mali_dump_hang(uint32_t slot, uint64_t jc_va)
+ 	printf("BEGONIA MALI DUMP: mfg global=%#x async=%#x async1=%#x qchannel=%#x | slot done counts %u/%u\n",
+ 	    rd32(mfgcfg, MFG_GLOBAL_CON), rd32(mfgcfg, MFG_ASYNC_CON), rd32(mfgcfg, MFG_ASYNC_CON_1),
+ 	    rd32(mfgcfg, MFG_QCHANNEL_CON), g_slot_done[0], g_slot_done[1]);
+-	mali_dump_mem("job", jc_va, 16u);
++	mali_dump_mem("job", jc_va, slot == 1u ? 32u : 16u);
+ 	if (tail != 0u && tail != jc_va) {
+ 		mali_dump_mem("tail", tail, 16u);
+ 	}
+@@ -717,7 +720,7 @@ mali_job_fault(uint32_t slot, uint64_t jc_va, uint32_t irq)
+ 	if (g_faults <= 8u || g_exp_adapt || (g_faults % 64u) == 0u) {
+ 		printf("BEGONIA MALI: job %s: slot=%u jc=%#llx head=%#llx js_status=%#x irq=%#x "
+ 		    "mmu_irq=%#x as_fault=%#x addr=%#llx gpu_fault=%#x (fault %u, step %u mask %#x)\n",
+-		    timeout ? "timeout" : "failed", slot, (unsigned long long)jc_va,
++		    mmu ? "mmu-fault" : (timeout ? "timeout" : "failed"), slot, (unsigned long long)jc_va,
+ 		    (unsigned long long)head, js_status, irq, mmu_irq, as_fault,
+ 		    (unsigned long long)as_addr, gpu_fault, g_faults, g_exp_step, g_exp_mask);
+ 	}
 @@ -742,7 +745,22 @@ mali_job_fault(uint32_t slot, uint64_t jc_va, uint32_t irq)
  			printf("BEGONIA MALI: GPU reset failed: reporting the GPU LOST\n");
  		}
@@ -279,6 +301,15 @@ diff --git a/bsd/dev/begonia_mali.c b/bsd/dev/begonia_mali.c
  		}
  	}
  	uint32_t affinity = (g_exp_mask & EXP_ONE_CORE) ? (g_shader_mask & (~g_shader_mask + 1u)) : g_shader_mask;
+@@ -1044,7 +1075,7 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
+ 	uint32_t timeout_ms = (g_exp_mask & EXP_LONG_TIMEOUT) ? MALI_LONG_TIMEOUT_MS : g_job_timeout_ms;
+ 	for (uint32_t us = 0; us < timeout_ms * 1000u; us += 10u) {
+ 		irq = rd32(mali, JOB_INT_RAWSTAT) & irqm;
+-		if (irq != 0u) {
++		if (irq != 0u || (rd32(mali, MMU_INT_RAWSTAT) & MMU_IRQ_AS0) != 0u) {
+ 			break;
+ 		}
+ 		delay(10);
 @@ -1081,15 +1112,235 @@ begonia_mali_submit(uint64_t jc_va, bool fragment)
  		}
  	}

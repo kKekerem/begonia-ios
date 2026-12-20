@@ -886,7 +886,7 @@ index d452c3a..3472760 100644
        bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
  
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
-index 943d9ac..3937144 100644
+index 943d9ac..da68706 100644
 --- a/inject/bgmtl_inject.m
 +++ b/inject/bgmtl_inject.m
 @@ -24,6 +24,7 @@
@@ -897,7 +897,67 @@ index 943d9ac..3937144 100644
  #include <execinfo.h>
  #include <fcntl.h>
  #include <pthread.h>
-@@ -73,6 +74,37 @@ exists(const char *p)
+@@ -52,6 +53,59 @@ static const char *const kAllow[] = { "com.apple.MercuryPoster", NULL };
+ static volatile int g_failures, g_registered, g_bb;
+ static volatile unsigned g_completed;
+ 
++/* Exported so Chlorophyll.bundle only stands down when bgmtl-inject actually registered a device. */
++int bgmtl_inject_did_register(void) { return g_registered; }
++
++static void ilog(const char *fmt, ...);
++static int exists(const char *p);
++
++/*
++ * Begonia 968c: early SystemStatusUI fallback hook (rdar:45025538 fix) installed in constructor
++ * before main() so SpringBoard gets Split1080_Wide on its very first status bar query.
++ */
++static Class g_bg_stui_ios_cls;
++static Class (*g_orig_stui_ios_vp)(id, SEL, id, id);
++static volatile int g_bg_stui_hooked;
++static int g_bg_stui_logged;
++
++int bgmtl_statusbar_hooked(void) { return g_bg_stui_hooked; }
++
++static Class
++bg_inject_stui_ios_vp(id self, SEL _cmd, id screen, id info)
++{
++   Class c = g_orig_stui_ios_vp ? g_orig_stui_ios_vp(self, _cmd, screen, info) : Nil;
++   if (!c && self == (id)g_bg_stui_ios_cls) {
++      c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080_Wide");
++      if (!c) c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080");
++      if (c && !g_bg_stui_logged) {
++         g_bg_stui_logged = 1;
++         ilog("%s: stui fallback -> Split1080_Wide", getprogname() ? getprogname() : "?");
++      }
++   }
++   return c;
++}
++
++static void
++bg_inject_install_statusbar_hook(void)
++{
++   if (g_bg_stui_hooked) return;
++   if (exists("/private/var/tmp/bgmtl.nostatusbar")) { g_bg_stui_hooked = 1; return; }
++   const char *prog = getprogname() ? getprogname() : "";
++   Class cls = NSClassFromString(@"STUIStatusBarVisualProvider_iOS");
++   if (!cls && !strcmp(prog, "SpringBoard")) {
++      dlopen("/System/Library/PrivateFrameworks/SystemStatusUI.framework/SystemStatusUI", RTLD_LAZY);
++      cls = NSClassFromString(@"STUIStatusBarVisualProvider_iOS");
++   }
++   if (!cls) return;
++   SEL sel = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
++   Method m = class_getClassMethod(cls, sel);
++   if (!m) { g_bg_stui_hooked = 1; return; }
++   g_bg_stui_ios_cls = cls;
++   g_orig_stui_ios_vp = (Class (*)(id, SEL, id, id))method_setImplementation(m, (IMP)bg_inject_stui_ios_vp);
++   g_bg_stui_hooked = 1;
++   ilog("%s: stui iOS visualProvider hooked (constructor)", prog);
++}
++
+ static void
+ ilog(const char *fmt, ...)
+ {
+@@ -73,6 +127,37 @@ exists(const char *p)
     return stat(p, &st) == 0;
  }
  
@@ -935,7 +995,7 @@ index 943d9ac..3937144 100644
  // The boot the state was written in (kern.bootsessionuuid; kern.boottime moves when the RTC is set, bgl-launch found): a launch that
  // never reached "alive" in an EARLIER boot was ended by the reboot (or by RunningBoard suspending the extension, which stops the
  // watchdog's clock), not by a crash, and does not count.
-@@ -290,10 +322,30 @@ install_diag(void)
+@@ -290,10 +375,30 @@ install_diag(void)
     method_setImplementation(m, (IMP)bgmtl_dnrs);
  }
  
@@ -966,7 +1026,7 @@ index 943d9ac..3937144 100644
     if (exists(F_BB_OFF)) { ilog("backboardd: %s present, stock", F_BB_OFF); return; }
     int crashtest = 0;
     FILE *a = fopen(F_BB_ARM, "r");
-@@ -324,10 +376,14 @@ bb_init(void)
+@@ -324,10 +429,14 @@ bb_init(void)
        setenv("BGMTL_SYNC", "1", 1);
        ilog("backboardd: BGMTL_SYNC=1 (synchronous commits)");
     }
@@ -983,11 +1043,20 @@ index 943d9ac..3937144 100644
     if (exists("/private/var/tmp/bgmtl-bb.full")) {     // experiment: full redraws (the first live run showed stale regions)
        setenv("CA_DISABLE_DIRTY_REGIONS", "1", 1);
        ilog("backboardd: CA_DISABLE_DIRTY_REGIONS=1");
+@@ -359,6 +468,8 @@ bgmtl_inject_init(void)
+          bb_init();
+          return;
+       }
++      /* Early statusbar fallback hook before main() (SpringBoard via DYLD_INSERT_LIBRARIES); leaves g_registered=0. */
++      bg_inject_install_statusbar_hook();
+       NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+       int allowed = 0;
+       for (const char *const *a = kAllow; *a; a++)
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
-index d36d906..b063e39 100644
+index d36d906..b804593 100644
 --- a/plugin/chlorophyll_plugin.m
 +++ b/plugin/chlorophyll_plugin.m
-@@ -24,7 +24,71 @@
+@@ -24,7 +24,73 @@
  #include "../src/bgmtl.m"
  #include <mach-o/dyld.h>
  #include <os/log.h>
@@ -1044,6 +1113,8 @@ index d36d906..b063e39 100644
 +bg_install_statusbar_hook(void)
 +{
 +   if (g_bg_stui_hooked) return;
++   int (*inj_hooked)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "bgmtl_statusbar_hooked");
++   if (inj_hooked && inj_hooked()) { g_bg_stui_hooked = 1; return; }
 +   struct stat st;
 +   if (stat("/private/var/tmp/bgmtl.nostatusbar", &st) == 0) { g_bg_stui_hooked = 1; return; }
 +   Class cls = NSClassFromString(@"STUIStatusBarVisualProvider_iOS");
@@ -1059,7 +1130,32 @@ index d36d906..b063e39 100644
  static os_log_t
  chl_log(void)
  {
-@@ -89,6 +153,11 @@ chl_refusal(unsigned *minor)
+@@ -68,6 +134,15 @@ chl_inject_loaded(void)
+    return 0;
+ }
+ 
++static int
++chl_inject_owns_device(void)
++{
++   if (!chl_inject_loaded()) return 0;
++   /* Begonia 968c: only yield when bgmtl-inject actually registered a device (not when it stood down due to bgmtl.off or SpringBoard statusbar hook). */
++   int (*did_reg)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "bgmtl_inject_did_register");
++   return did_reg ? did_reg() : 1;
++}
++
+ @interface CHLDevice : BGMTLDevice
+ @end
+ 
+@@ -79,7 +154,7 @@ chl_refusal(unsigned *minor)
+    if (chl_exists("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.off")) return "chlorophyll.off exists";
+    if (chl_listed("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.deny", name) == 1) return "listed in chlorophyll.deny";
+    if (chl_listed("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.allow", name) == 0) return "chlorophyll.allow exists and does not list it";
+-   if (chl_inject_loaded()) return "the bgmtl inject owns this process's device";
++   if (chl_inject_owns_device()) return "the bgmtl inject owns this process's device";
+    /* backboardd's Metal mode belongs to bgl-launch and the inject (compositor profile, readback, watchdog); when they chose
+     * the CPU renderer (bgmtl-bb.off) that is the fallback, and a plugin device there composited without the compositor
+     * profile (static areas showed the zoomed wallpaper) */
+@@ -89,6 +164,11 @@ chl_refusal(unsigned *minor)
  }
  
  @implementation CHLDevice
@@ -1071,7 +1167,7 @@ index d36d906..b063e39 100644
  /*
   * Refused here, before an object exists: Metal does [[class alloc] initWithAcceleratorPort:], and an object released
   * before _MTLDevice's -init ran crashes in its -dealloc (dispatch_release(NULL); backboardd crash-looped, 2026-10-24).
-@@ -96,10 +165,12 @@ chl_refusal(unsigned *minor)
+@@ -96,10 +176,12 @@ chl_refusal(unsigned *minor)
   */
  + (instancetype)allocWithZone:(struct _NSZone *)zone
  {
@@ -1084,7 +1180,7 @@ index d36d906..b063e39 100644
        return nil;
     }
     return [super allocWithZone:zone];
-@@ -116,6 +187,7 @@ chl_refusal(unsigned *minor)
+@@ -116,6 +198,7 @@ chl_refusal(unsigned *minor)
     self = [super initWithAcceleratorPort:port];
     if (self && ![self rwa]) {
        os_log(chl_log(), "%{public}s[%d]: no device: the GPU user client could not be opened (sandbox?)", name, getpid());
@@ -1092,7 +1188,7 @@ index d36d906..b063e39 100644
        [self release];   /* fully initialized here: BGMTLDevice's own teardown, as bgmtl_create_device does */
        return nil;
     }
-@@ -135,7 +207,16 @@ chl_refusal(unsigned *minor)
+@@ -135,7 +218,16 @@ chl_refusal(unsigned *minor)
         * Off: those images are decoded and uploaded as ordinary textures.
         */
        setenv("CA_USE_CGTEXTUREDATA", "0", 0);
@@ -1110,7 +1206,7 @@ index d36d906..b063e39 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..0f4b9bd 100644
+index b3a614e..5e39644 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,8 +18,10 @@
@@ -1754,15 +1850,17 @@ index b3a614e..0f4b9bd 100644
           // debugging (/private/var/tmp/bgmtl.dumpatt with the trace): colour 0 right after each blur-chain draw, before any
           // later draw of the pass touches it
           if (bg_trace() && w->color_count && w->color[0] && access("/private/var/tmp/bgmtl.dumpatt", F_OK) == 0 &&
-@@ -1194,7 +1585,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1194,8 +1585,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        } else if (w->kind == BG_WORK_MIPMAPS) {
           if (rwa_texture_generate_mipmaps([(BGMTLTexture *)w->dst rwaTexture]) != 0)
              BG_LOG("blit: generateMipmapsForTexture: no mip chain made\n");
 -      } else if (w->kind == BG_WORK_TEXCOPY &&
+-                 rwa_texture_copy([(BGMTLTexture *)w->src rwaTexture], (unsigned)w->t_slevel, (unsigned)w->t_sslice,
 +      } else if (w->kind == BG_WORK_TEXCOPY && bg_flush_before_surface_copy(dev, (BGMTLTexture *)w->src) &&
-                  rwa_texture_copy([(BGMTLTexture *)w->src rwaTexture], (unsigned)w->t_slevel, (unsigned)w->t_sslice,
++                 rwa_texture_copy([(BGMTLTexture *)w->src rwaTextureSampled], (unsigned)w->t_slevel, (unsigned)w->t_sslice,
                                    (const unsigned[3]){ (unsigned)w->t_sorg[0], (unsigned)w->t_sorg[1], (unsigned)w->t_sorg[2] },
                                    [(BGMTLTexture *)w->dst rwaTexture], (unsigned)w->t_dlevel, (unsigned)w->t_dslice,
+                                   (const unsigned[3]){ (unsigned)w->t_dorg[0], (unsigned)w->t_dorg[1], (unsigned)w->t_dorg[2] },
 @@ -1210,12 +1601,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
              memmove((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, (uint8_t *)[(BGMTLBuffer *)w->src contents] + w->src_off, w->size);
           else
@@ -1864,12 +1962,13 @@ index b3a614e..0f4b9bd 100644
              for (unsigned i = 0; i < w->color_count; i++) {
                 BGMTLTexture *t = (BGMTLTexture *)w->color[i];
 +               if (!t || ![t isKindOfClass:[BGMTLTexture class]] || [t isShadow]) continue;
-+               rwa_texture_flush_surface([t rwaTexture]);
+                rwa_texture_flush_surface([t rwaTexture]);
+-               if ([t iosurface]) {
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
-+                  if (!written) written = [NSMutableSet set];
-+                  [written addObject:(id)[t iosurface]];
-+               }
-+            }
+                   if (!written) written = [NSMutableSet set];
+                   [written addObject:(id)[t iosurface]];
+                }
+             }
 +         } else if (w->kind == BG_WORK_DISPATCH) {
 +            for (unsigned i = 0; i < w->texture_count; i++) {
 +               BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
@@ -1883,13 +1982,12 @@ index b3a614e..0f4b9bd 100644
 +         } else if (w->kind == BG_WORK_TEXCOPY || w->kind == BG_WORK_BUF2TEX || w->kind == BG_WORK_MIPMAPS) {
 +            BGMTLTexture *t = (BGMTLTexture *)w->dst;
 +            if (t && [t isKindOfClass:[BGMTLTexture class]] && ![t isShadow]) {
-                rwa_texture_flush_surface([t rwaTexture]);
--               if ([t iosurface]) {
++               rwa_texture_flush_surface([t rwaTexture]);
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
-                   if (!written) written = [NSMutableSet set];
-                   [written addObject:(id)[t iosurface]];
-                }
-             }
++                  if (!written) written = [NSMutableSet set];
++                  [written addObject:(id)[t iosurface]];
++               }
++            }
 +         }
 +      }
        // A GPU write does not change an IOSurface's seed, but consumers cache by it: the ES compositor re-uploads a surface it
@@ -1907,8 +2005,43 @@ index b3a614e..0f4b9bd 100644
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
  }
-@@ -1472,6 +1951,9 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1468,10 +1947,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    _offsets[index] = offset;
+    if (index + 1 > _highest) _highest = (unsigned)index + 1;
+ }
++- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
++{
++   if (index < BG_MAX_BINDINGS) _offsets[index] = offset;
++}
++- (void)setBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)r
++{
++   for (NSUInteger i = 0; i < r.length; i++)
++      [self setBuffer:buffers[i] offset:(offsets ? offsets[i] : 0) atIndex:r.location + i];
++}
+ - (void)setTexture:(id)t atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _textures[i] = t; if (i + 1 > _thigh) _thigh = (unsigned)i + 1; } }
++- (void)setTextures:(const id *)ts withRange:(NSRange)r
++{
++   for (NSUInteger i = 0; i < r.length; i++) [self setTexture:ts[i] atIndex:r.location + i];
++}
  - (void)setSamplerState:(id)s atIndex:(NSUInteger)i { if (i < BG_MAX_TEX) { _samplers[i] = s; if (i + 1 > _shigh) _shigh = (unsigned)i + 1; } }
++- (void)setSamplerStates:(const id *)ss withRange:(NSRange)r
++{
++   for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:ss[i] atIndex:r.location + i];
++}
++- (void)setSamplerState:(id)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i
++{
++   (void)lo; (void)hi;
++   [self setSamplerState:s atIndex:i];
++}
++- (void)setSamplerStates:(const id *)ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r
++{
++   (void)lo; (void)hi;
++   [self setSamplerStates:ss withRange:r];
++}
++- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
++{
++   if (length) BG_LOG("compute: threadgroupMemory length=%lu atIndex=%lu\n", (unsigned long)length, (unsigned long)index);
++}
  - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
  {
 +   NSUInteger soff = 0;
@@ -1917,7 +2050,7 @@ index b3a614e..0f4b9bd 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:length < 16 ? 16 : length options:0] autorelease];
     if (!b) { BG_LOG("setBytes: no buffer\n"); return; }
     [_scratch addObject:b];
-@@ -1588,6 +2070,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1588,6 +2101,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  
  // ---- texture / sampler / render pipeline ----------------------------------------------------------------------------
@@ -1953,7 +2086,7 @@ index b3a614e..0f4b9bd 100644
  @implementation BGMTLTexture
  + (void)load { ensure_protocol(self, "MTLTexture"); ensure_protocol(self, "MTLTextureImplementation"); }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d
-@@ -1602,7 +2113,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1602,7 +2144,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     self = [super init];
     if (!self) return nil;
     if (![device rwa] || !d) { [self release]; return nil; }
@@ -1963,7 +2096,7 @@ index b3a614e..0f4b9bd 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2127,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2158,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -2074,7 +2207,7 @@ index b3a614e..0f4b9bd 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,48 +2256,537 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,48 +2287,537 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -2635,12 +2768,18 @@ index b3a614e..0f4b9bd 100644
     }
     return _tex;
  }
-@@ -1732,9 +2827,14 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1732,9 +2858,20 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     unsigned o[3] = { (unsigned)r.origin.x, (unsigned)r.origin.y, (unsigned)r.origin.z };
     unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
     char why[256] = { 0 };
 +   _ncHasHash = NO; _linHasHash = NO;
     bg_lock();
++   if (_shadow && !_shadowFilled && _surface &&
++       (r.origin.x || r.origin.y || r.size.width < _shape.width || r.size.height < _shape.height)) {
++      [self shadowRefreshLocked];
++      _shadowSeed = IOSurfaceGetSeed((IOSurfaceRef)_surface);
++      _shadowFilled = YES;
++   }
     if (rwa_texture_write(_tex, (unsigned)level, (unsigned)slice, o, sz, bytes, bpr, why, sizeof(why)) != 0) BG_LOG("replaceRegion: %s\n", why);
     bg_unlock();
 +   if (_shadow) {
@@ -2650,7 +2789,15 @@ index b3a614e..0f4b9bd 100644
  }
  - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
  {
-@@ -1771,6 +2871,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1748,6 +2885,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
+    char why[256] = { 0 };
+    bg_lock();
++   if (_shadow) (void)[self rwaTextureSampledLocked];
+    if (rwa_texture_read(_tex, (unsigned)level, (unsigned)slice, o, sz, bytes, bpr, why, sizeof(why)) != 0) BG_LOG("getBytes: %s\n", why);
+    bg_unlock();
+ }
+@@ -1771,6 +2909,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -2659,7 +2806,7 @@ index b3a614e..0f4b9bd 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1838,6 +2940,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1838,6 +2978,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        MTLRenderPassColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
        if (!a || ![a texture]) continue;
        _color[i] = [[a texture] retain];
@@ -2668,7 +2815,7 @@ index b3a614e..0f4b9bd 100644
        _ncolor = i + 1;
        if ([a loadAction] == MTLLoadActionClear) {
           MTLClearColor c = [a clearColor];
-@@ -1855,11 +2959,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1855,11 +2997,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
     if (da && [da texture]) {
        _depth = [[da texture] retain];
@@ -2687,7 +2834,7 @@ index b3a614e..0f4b9bd 100644
        if ([sa loadAction] == MTLLoadActionClear) { _clear_stencil_v = (unsigned)[sa clearStencil]; _clear_stencil_pending = YES; }
     }
     // The pass's clears happen HERE, at the start of the pass, as one piece of work of their own -- not inside the first draw. A pass that
-@@ -1868,7 +2978,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1868,7 +3016,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BGWork *w = [[[BGWork alloc] init] autorelease];
        w->kind = BG_WORK_CLEAR;
        w->color_count = _ncolor;
@@ -2701,7 +2848,7 @@ index b3a614e..0f4b9bd 100644
        w->clear_mask = _clear_mask;
        memcpy(w->clear_vals, _clear_vals, sizeof(_clear_vals));
        w->depth = [_depth retain];
-@@ -1897,19 +3012,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,19 +3050,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -2746,7 +2893,7 @@ index b3a614e..0f4b9bd 100644
     _range[0] = (float)v.znear; _range[1] = (float)v.zfar; _have_range = YES;
  }
  - (void)setDepthStencilState:(id)state { BG_TRACE("setDepthStencilState %p\n", state); [_depth_state release]; _depth_state = [state retain]; }
-@@ -1951,8 +3091,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +3129,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
@@ -2899,7 +3046,7 @@ index b3a614e..0f4b9bd 100644
     w->render = [_pipeline retain];
     w->vcount = _vhigh > _fhigh ? _vhigh : _fhigh;
     w->count = _fhigh;
-@@ -1973,13 +3257,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1973,13 +3295,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BG_LOG("draw: texture slot %u was not bound; a zero texture stands in\n", idx);
     }
     w->color_count = _ncolor;
