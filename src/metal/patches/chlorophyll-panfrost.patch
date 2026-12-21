@@ -26,7 +26,7 @@ index 004d327..f7ad57e 100644
        /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
        if (n->num < 5) {
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..cdf9410 100644
+index 67912be..490c20a 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -225,7 +225,8 @@ index 67912be..cdf9410 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -654,5 +751,7 @@ rwa_device_close(struct rwa_device *device)
+@@ -654,6 +751,8 @@ rwa_device_close(struct rwa_device *device)
+ {
     if (!device)
        return;
 +   if (device->null_buf)
@@ -498,7 +499,8 @@ index 67912be..cdf9410 100644
     }
     argbuf_scrub(texture->device, NULL, texture, NULL);
     /* The view first: it holds a reference of its own on the resource. Nothing has to
-@@ -3848,23 +4080,40 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -3848,10 +4080,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+ 
           if (!member) {
              if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
 -               say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
@@ -506,8 +508,22 @@ index 67912be..cdf9410 100644
 -                   bindings->buffer_count == 1 ? " was" : "s were");
 -               return -1;
 +               /* Begonia 968g: Photos (vertex_main+fragment_main) declares optional buffer slots that it leaves
-+                * unbound on some draws ("fragment_main reads buffer 5 and 3 buffers were bound"). Stand in with
-+                * a shared zero-filled 64 KiB buffer instead of dropping every photo grid draw! */
++                * unbound on some draws ("fragment_main reads buffer 5 and 3 buffers were bound"). Let bind_stage
++                * stand in with a shared zero-filled 64 KiB device->null_buf instead of dropping photo draws. */
++               break;
+             }
+             b = bindings->buffers[r->index];
+             /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
+@@ -4027,11 +4259,31 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+          switch (r->kind) {
+          case AIR_RESOURCE_DEVICE_BUFFER:
+          case AIR_RESOURCE_CONSTANT_BUFFER:
+-            b = bindings->buffers[r->index];
+-            /* and Metal's own offset on it, which check_bindings has already judged */
+-            if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
+-                                     why_size) != 0)
+-               return -1;
++            if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
 +               if (!device->null_buf) {
 +                  char nwhy[64] = { 0 };
 +                  device->null_buf = rwa_buffer_create(device, 65536, nwhy, sizeof(nwhy));
@@ -524,40 +540,18 @@ index 67912be..cdf9410 100644
 +                  return -1;
 +               }
 +               b = device->null_buf;
-+               moffset = 0;
++               boffset = 0;
 +            } else {
 +               b = bindings->buffers[r->index];
-+               /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
-+                * have nowhere to put: an application that packs several uniform blocks
-+                * into one allocation and moves the offset per draw is the ordinary case,
-+                * and the window server of this port does it 55 times a boot.
-+                */
-+               char what[96];
-+
-+               if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
++               /* and Metal's own offset on it, which check_bindings has already judged */
++               if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
 +                                        why_size) != 0)
 +                  return -1;
-+               snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
-+               if (buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size) != 0)
-+                  return -1;
-             }
--            b = bindings->buffers[r->index];
--            /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
--             * have nowhere to put: an application that packs several uniform blocks
--             * into one allocation and moves the offset per draw is the ordinary case,
--             * and the window server of this port does it 55 times a boot.
--             */
--            char what[96];
--
--            if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
--                                     why_size) != 0)
--               return -1;
--            snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
--            if (buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size) != 0)
--               return -1;
-          }
-          /* `r->size` is air.buffer_size, which a member never carries: the frontend
-@@ -4133,6 +4382,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
++            }
+             break;
+          case AIR_RESOURCE_TEXTURE:
+          case AIR_RESOURCE_IMAGE:
+@@ -4133,6 +4385,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           if (!t->view) {
              struct pipe_sampler_view tmpl = { 0 };
              u_sampler_view_default_template(&tmpl, t->res, t->res->format);
@@ -568,7 +562,7 @@ index 67912be..cdf9410 100644
              t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
              if (!t->view) {
                 say(why, why_size, "%s would not make a sampler view of the %s bound at "
-@@ -4225,13 +4478,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4225,13 +4481,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
        }
     }
  
@@ -589,7 +583,7 @@ index 67912be..cdf9410 100644
           int sidx = info->tex_sampler[t];
           if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
              samplers[t] = orig[sidx];
-@@ -4405,6 +4663,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -4405,6 +4666,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
        .grid = { groups[0], groups[1], groups[2] },
     };
     pipe->launch_grid(pipe, &grid);
@@ -597,7 +591,7 @@ index 67912be..cdf9410 100644
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
      * say which dispatch did not come back -- and because the buffers are mapped the
-@@ -4431,6 +4690,7 @@ rwa_flush(struct rwa_device *device)
+@@ -4431,6 +4693,7 @@ rwa_flush(struct rwa_device *device)
  {
     struct pipe_fence_handle *fence = NULL;
     device->pipe->flush(device->pipe, &fence, 0);
@@ -605,7 +599,7 @@ index 67912be..cdf9410 100644
     return (struct rwa_fence *)fence;
  }
  
-@@ -5193,6 +5453,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+@@ -5193,6 +5456,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
      * -- the same trap delete_compute_state is about.
      */
     state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
@@ -613,7 +607,7 @@ index 67912be..cdf9410 100644
     state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
     free(state);
  }
-@@ -7112,6 +7373,7 @@ rwa_render_destroy(struct rwa_render *render)
+@@ -7112,6 +7376,7 @@ rwa_render_destroy(struct rwa_render *render)
        pipe->set_vertex_buffers(pipe, 0, NULL);
        pipe->delete_vertex_elements_state(pipe, render->velem);
     }
@@ -621,7 +615,7 @@ index 67912be..cdf9410 100644
     if (render->vbuf)
        pipe_resource_reference(&render->vbuf, NULL);
  
-@@ -7190,9 +7452,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7190,9 +7455,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
           say(why, why_size, "colour attachment %u (%s) was made without MTLTextureUsageRenderTarget", i, t->format_name);
           goto fail;
        }
@@ -640,7 +634,7 @@ index 67912be..cdf9410 100644
        fb.cbufs[i] = surf[i];
     }
     if (present == 0 && !clear->depth) {
-@@ -7200,9 +7468,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7200,9 +7471,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
     }
     if (clear->depth) {
        struct rwa_texture *t = clear->depth;
@@ -654,7 +648,7 @@ index 67912be..cdf9410 100644
        fb.zsbuf = zsurf;
     }
     fb.width = w;
-@@ -7235,7 +7504,9 @@ fail:
+@@ -7235,7 +7507,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -664,7 +658,7 @@ index 67912be..cdf9410 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7444,6 +7715,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7444,6 +7718,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      */
     unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
     unsigned w = 0, h = 0, present = 0;
@@ -673,7 +667,7 @@ index 67912be..cdf9410 100644
     for (unsigned i = 0; i < draw->color_count; i++) {
        struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
        char what[48];
-@@ -7451,6 +7724,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7451,6 +7727,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
         * cbuf). The wallpaper poster's passes have one, and failing them tripped its watchdog. */
        if (!t)
           continue;
@@ -695,7 +689,7 @@ index 67912be..cdf9410 100644
        snprintf(what, sizeof(what), "colour attachment %u", i);
        if (!attachment_shape_fits(t, samples, what, why, why_size))
           return -1;
-@@ -7465,16 +7753,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7465,16 +7756,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
               render->shape.color_format[i]);
           return -1;
        }
@@ -716,7 +710,7 @@ index 67912be..cdf9410 100644
     }
  
     /* The depth/stencil attachment, by the same checks and one more: it is the only
-@@ -7502,8 +7790,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7502,8 +7793,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                              "could be drawn into", t->format_name);
           return -1;
        }
@@ -727,7 +721,7 @@ index 67912be..cdf9410 100644
        if (present == 0) {
           w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
           h = th;
-@@ -7530,7 +7818,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7530,7 +7821,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     }
  
     /* The framebuffer, from the caller's own textures: each texture's cached surface (texture_surface), so the
@@ -736,7 +730,7 @@ index 67912be..cdf9410 100644
      */
     struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
     struct pipe_surface *zsurf = NULL;
-@@ -7541,26 +7829,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7541,26 +7832,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * the next driver rather than by this comment.
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -774,7 +768,7 @@ index 67912be..cdf9410 100644
           return -1;
        }
        fb.zsbuf = zsurf;
-@@ -7577,17 +7867,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,17 +7870,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -802,7 +796,7 @@ index 67912be..cdf9410 100644
        pipe->texture_barrier(pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
  
     /* The viewport, and now its z as well. Gallium's window depth is
-@@ -7597,23 +7896,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7597,23 +7899,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * freedreno hands exactly that to GRAS_CL_Z_CLAMP). The default is { 0, 1 }, the
      * identity, which is the 1.0/0.0 every draw before depth existed used.
      */
@@ -846,7 +840,7 @@ index 67912be..cdf9410 100644
  
     {
        /* Chlorophyll: Metal's scissor test (see rwa_draw.scissor), clamped to the attachment as Metal requires. */
-@@ -7624,24 +7928,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7624,24 +7931,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           unsigned y1 = MIN2((uint64_t)draw->scissor[1] + draw->scissor[3], h);
           sc = (struct pipe_scissor_state){ .minx = x0, .miny = y0, .maxx = x1, .maxy = y1 };
        }
@@ -908,7 +902,7 @@ index 67912be..cdf9410 100644
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -7712,7 +8043,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7712,7 +8046,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
      * other order worked; it worked by permission and not by contract.
      */
@@ -968,7 +962,7 @@ index ee2b232..b004ad0 100644
  int rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char *why, size_t why_size);
  
 diff --git a/air/air_to_nir.c b/air/air_to_nir.c
-index d452c3a..3472760 100644
+index d452c3a..1139618 100644
 --- a/air/air_to_nir.c
 +++ b/air/air_to_nir.c
 @@ -1797,6 +1797,18 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
@@ -990,7 +984,7 @@ index d452c3a..3472760 100644
        bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
        bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
  
-@@ -2530,6 +2542,39 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+@@ -2532,6 +2544,39 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
           res = nir_unpack_32_2x16(&c->b, x);
        else if (sn == 2 && sb == 16 && dn == 1 && db == 32)
           res = nir_pack_32_2x16(&c->b, x);
@@ -1402,7 +1396,7 @@ index d36d906..85d89ee 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..da16209 100644
+index b3a614e..8b06bfd 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,8 +18,10 @@
@@ -1709,7 +1703,7 @@ index b3a614e..da16209 100644
        if (shape.color_format[i]) shape.color_count = i + 1;
        if (!a) { shape.color_blend[i].write_mask = 0xf; continue; }
        shape.color_blend[i].blending_enabled = [a isBlendingEnabled];
-@@ -796,10 +967,27 @@ bg_air_slice(NSData *d)
+@@ -796,11 +967,28 @@ bg_air_slice(NSData *d)
     char why[512] = { 0 };
     struct rwa_render_info info;
     memset(&info, 0, sizeof(info));
@@ -1717,6 +1711,7 @@ index b3a614e..da16209 100644
 -   struct rwa_render *r = rwa_render_create(_rwa, vair ? vair.bytes : NULL, vair ? vair.length : 0, vertex ? [[vertex name] UTF8String] : NULL, fair.bytes, fair.length,
 -                                            [[fragment name] UTF8String], &shape, &info, why, sizeof(why));
 -   bg_unlock();
+-   if (!r) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   __block struct rwa_render *r = NULL;
 +   {   /* 961: the shader compile on the 16 MB stack */
 +      char *whyp = why;
@@ -1735,13 +1730,13 @@ index b3a614e..da16209 100644
 +         bg_unlock();
 +      });
 +   }
--   if (!r) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   if (!r) {
 +      if (!getenv("BGMTL_BB")) bg_ycc_diag_log("rpipe FAIL %s+%s: %s\n", vertex ? [[vertex name] UTF8String] : "-", [[fragment name] UTF8String], why);
 +      return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   }
     BGMTLRenderPipeline *p = [[BGMTLRenderPipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_render_destroy(r); bg_unlock(); return [self bgFail:error with:@"_MTLRenderPipelineState refused to initialise"]; }
+    p->_owner = self; p->_render = r; p->_info = info;
 @@ -813,6 +1001,29 @@ bg_air_slice(NSData *d)
     BG_LOG("render pipeline %s + %s: vertex_buffers=%u fragment_buffers=%u fragment_textures=%u samplers=%u streams=%u\n",
            vertex ? [[vertex name] UTF8String] : "(generated)", [[fragment name] UTF8String], info.vertex_buffers, info.fragment_buffers,
@@ -1772,13 +1767,14 @@ index b3a614e..da16209 100644
     return p;
  }
  
-@@ -828,9 +1039,23 @@ bg_air_slice(NSData *d)
+@@ -828,10 +1039,24 @@ bg_air_slice(NSData *d)
     if (!air.length) return [self bgFail:error with:@"function has no bitcode"];
     char why[512] = { 0 };
     struct rwa_compute_info info = { 0 };
 -   bg_lock();
 -   struct rwa_compute *c = rwa_compute_create(_rwa, air.bytes, air.length, [[function name] UTF8String], &info, why, sizeof(why));
 -   bg_unlock();
+-   if (!c) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   __block struct rwa_compute *c = NULL;
 +   {   /* 961: the shader compile on the 16 MB stack */
 +      char *whyp = why;
@@ -1793,13 +1789,13 @@ index b3a614e..da16209 100644
 +         bg_unlock();
 +      });
 +   }
--   if (!c) return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   if (!c) {
 +      if (!getenv("BGMTL_BB")) bg_ycc_diag_log("cpipe FAIL %s: %s\n", [[function name] UTF8String], why);
 +      return [self bgFail:error with:[NSString stringWithUTF8String:why]];
 +   }
     BGMTLComputePipeline *p = [[BGMTLComputePipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_compute_destroy(c); bg_unlock(); return [self bgFail:error with:@"_MTLComputePipelineState refused to initialise"]; }
+    p->_owner = self;
 @@ -903,7 +1128,16 @@ bg_air_slice(NSData *d)
     if (_deallocator) { _deallocator(_contents, _length); Block_release(_deallocator); }
     [super dealloc];
@@ -1919,7 +1915,7 @@ index b3a614e..da16209 100644
     for (BGWork *w in _work) {
        if (w->kind == BG_WORK_DISPATCH) {
           struct rwa_buffer *bufs[BG_MAX_BINDINGS] = { NULL };
-@@ -1106,24 +1391,34 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1106,11 +1391,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           }
           struct rwa_texture *texs[BG_MAX_TEX] = { NULL };
           struct rwa_sampler *smps[BG_MAX_TEX] = { NULL };
@@ -1938,9 +1934,7 @@ index b3a614e..da16209 100644
              [self bgFailWith:[NSString stringWithUTF8String:why] code:2];
              break;
           }
-       } else if (w->kind == BG_WORK_CLEAR) {
-          struct rwa_texture *colors[8] = { NULL };
-          for (unsigned i = 0; i < w->color_count; i++) colors[i] = [(BGMTLTexture *)w->color[i] rwaTexture];
+@@ -1120,12 +1411,16 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           struct rwa_clear cl;
           memset(&cl, 0, sizeof(cl));
           cl.color = colors; cl.color_count = w->color_count; cl.color_mask = w->clear_mask;
@@ -1951,12 +1945,13 @@ index b3a614e..da16209 100644
           if (w->clear_depth_set) cl.clear_depth = &w->clear_depth;
           if (w->clear_stencil_set) cl.clear_stencil = &w->clear_stencil;
 -         if (rwa_render_clear([dev rwa], &cl, why, sizeof(why)) != 0)
--            BG_LOG("clear skipped: %s\n", why);   // one bad clear no longer drops the rest of the frame (see the draw below)
 +         if (rwa_render_clear([dev rwa], &cl, why, sizeof(why)) != 0) {
-+            BG_LOG("clear skipped: %s\n", why);   // one bad clear no longer drops the rest of the frame (see the draw below)
+             BG_LOG("clear skipped: %s\n", why);   // one bad clear no longer drops the rest of the frame (see the draw below)
 +            if (!getenv("BGMTL_BB")) bg_ycc_diag_log("clear FAIL: %s\n", why);
 +         }
        } else if (w->kind == BG_WORK_DRAW) {
+          BGMTLRenderPipeline *rp = (BGMTLRenderPipeline *)w->render;
+          struct rwa_buffer *vb[BG_MAX_BINDINGS] = { NULL }, *fb[BG_MAX_BINDINGS] = { NULL };
 @@ -1142,12 +1437,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           }
           struct rwa_texture *texs[BG_MAX_TEX] = { NULL }, *colors[8] = { NULL };
@@ -1990,6 +1985,7 @@ index b3a614e..da16209 100644
           /* A draw the runtime refuses is skipped and logged, and the rest of the command buffer still runs. Failing the
            * whole command buffer left the frame's later passes undrawn (the wallpaper area black or grey, stale wedges in
            * the poster editor) and counted towards the watchdog that switches Metal off. */
+-         if (rwa_render_draw(rp->_render, &dr, why, sizeof(why)) != 0)
 +         /* Loxy (26 Nov 2026): CoreAnimation's luma_boost_lph is a full-screen pass every frame (destination + a LUT
 +          * term); with framebuffer fetch it costs Panfrost a flush, a full-screen preload and a write-back per frame.
 +          * /private/var/tmp/bgmtl-bb.noluma skips it (A/B switch while its effect on the picture is checked). */
@@ -2063,10 +2059,8 @@ index b3a614e..da16209 100644
 +               }
 +            }
 +         }
--         if (rwa_render_draw(rp->_render, &dr, why, sizeof(why)) != 0)
--            BG_LOG("draw skipped: %s\n", why);
 +         if (rwa_render_draw(rp->_render, &dr, why, sizeof(why)) != 0) {
-+            BG_LOG("draw skipped: %s\n", why);
+             BG_LOG("draw skipped: %s\n", why);
 +            if (!getenv("BGMTL_BB")) bg_ycc_diag_log("draw FAIL %s: %s\n", rp->_names ? rp->_names : "?", why);
 +         }
 +         if (w->diag && rwa_finish([dev rwa], why, sizeof(why)) == 0) {   // Loxy (26 Nov 2026): see bgRecordDraw
@@ -2241,15 +2235,6 @@ index b3a614e..da16209 100644
 +            for (unsigned i = 0; i < w->texture_count; i++) {
 +               BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
 +               if (!t || ![t isKindOfClass:[BGMTLTexture class]] || ([t usage] != 0 && !([t usage] & MTLTextureUsageShaderWrite)) || [t isShadow]) continue;
-+               rwa_texture_flush_surface([t rwaTexture]);
-+               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
-+                  if (!written) written = [NSMutableSet set];
-+                  [written addObject:(id)[t iosurface]];
-+               }
-+            }
-+         } else if (w->kind == BG_WORK_TEXCOPY || w->kind == BG_WORK_BUF2TEX || w->kind == BG_WORK_MIPMAPS) {
-+            BGMTLTexture *t = (BGMTLTexture *)w->dst;
-+            if (t && [t isKindOfClass:[BGMTLTexture class]] && ![t isShadow]) {
                 rwa_texture_flush_surface([t rwaTexture]);
 -               if ([t iosurface]) {
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
@@ -2257,6 +2242,15 @@ index b3a614e..da16209 100644
                    [written addObject:(id)[t iosurface]];
                 }
              }
++         } else if (w->kind == BG_WORK_TEXCOPY || w->kind == BG_WORK_BUF2TEX || w->kind == BG_WORK_MIPMAPS) {
++            BGMTLTexture *t = (BGMTLTexture *)w->dst;
++            if (t && [t isKindOfClass:[BGMTLTexture class]] && ![t isShadow]) {
++               rwa_texture_flush_surface([t rwaTexture]);
++               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
++                  if (!written) written = [NSMutableSet set];
++                  [written addObject:(id)[t iosurface]];
++               }
++            }
 +         }
 +      }
        // A GPU write does not change an IOSurface's seed, but consumers cache by it: the ES compositor re-uploads a surface it
@@ -3078,7 +3072,7 @@ index b3a614e..da16209 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1838,6 +3015,18 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1838,6 +3015,21 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        MTLRenderPassColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
        if (!a || ![a texture]) continue;
        _color[i] = [[a texture] retain];
@@ -3088,16 +3082,19 @@ index b3a614e..da16209 100644
 +         _resolve[i] = [[a resolveTexture] retain];
 +         _resolve_level[i] = (unsigned)[a resolveLevel];
 +         _resolve_slice[i] = (unsigned)[a resolveSlice];
-+         if (!getenv("BGMTL_BB"))
++         if (!getenv("BGMTL_BB")) {
++            BGMTLTexture *ct = (BGMTLTexture *)_color[i];
++            BGMTLTexture *rt = (BGMTLTexture *)_resolve[i];
 +            bg_ycc_diag_log("resolve att=%u src=%lux%lu(s=%lu) -> dst=%lux%lu\n", i,
-+                            (unsigned long)[_color[i] width], (unsigned long)[_color[i] height],
-+                            (unsigned long)[_color[i] sampleCount],
-+                            (unsigned long)[_resolve[i] width], (unsigned long)[_resolve[i] height]);
++                            (unsigned long)[ct width], (unsigned long)[ct height],
++                            (unsigned long)[ct sampleCount],
++                            (unsigned long)[rt width], (unsigned long)[rt height]);
++         }
 +      }
        _ncolor = i + 1;
        if ([a loadAction] == MTLLoadActionClear) {
           MTLClearColor c = [a clearColor];
-@@ -1855,11 +3044,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1855,11 +3047,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
     if (da && [da texture]) {
        _depth = [[da texture] retain];
@@ -3116,7 +3113,7 @@ index b3a614e..da16209 100644
        if ([sa loadAction] == MTLLoadActionClear) { _clear_stencil_v = (unsigned)[sa clearStencil]; _clear_stencil_pending = YES; }
     }
     // The pass's clears happen HERE, at the start of the pass, as one piece of work of their own -- not inside the first draw. A pass that
-@@ -1868,7 +3063,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1868,7 +3066,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BGWork *w = [[[BGWork alloc] init] autorelease];
        w->kind = BG_WORK_CLEAR;
        w->color_count = _ncolor;
@@ -3130,13 +3127,16 @@ index b3a614e..da16209 100644
        w->clear_mask = _clear_mask;
        memcpy(w->clear_vals, _clear_vals, sizeof(_clear_vals));
        w->depth = [_depth retain];
-@@ -1881,4 +3081,4 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1880,7 +3083,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    }
     return self;
  }
 -- (void)dealloc { for (unsigned i = 0; i < 8; i++) [_color[i] release]; [_scratch release]; [_depth release]; [_depth_state release]; [super dealloc]; }
 +- (void)dealloc { for (unsigned i = 0; i < 8; i++) { [_color[i] release]; [_resolve[i] release]; } [_scratch release]; [_depth release]; [_depth_state release]; [super dealloc]; }
  - (id)device { return [_cb device]; }
-@@ -1897,19 +3097,46 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+ - (void)setRenderPipelineState:(id)s { _pipeline = s; BG_TRACE("setPipeline %s\n", ((BGMTLRenderPipeline *)s)->_names); }
+ - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i
+@@ -1897,21 +3100,48 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -3183,7 +3183,9 @@ index b3a614e..da16209 100644
 +- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)c { if (v && c) [self setViewport:v[0]]; }
 +- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c { if (r && c) [self setScissorRect:r[0]]; }
  - (void)setDepthStencilState:(id)state { BG_TRACE("setDepthStencilState %p\n", state); [_depth_state release]; _depth_state = [state retain]; }
-@@ -1951,8 +3178,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+ - (void)setStencilReferenceValue:(uint32_t)v { BG_TRACE("setStencilReference %u\n", v); _stencil_ref[0] = _stencil_ref[1] = v; }
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { _stencil_ref[0] = f; _stencil_ref[1] = b; }
+@@ -1951,8 +3181,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
@@ -3336,7 +3338,7 @@ index b3a614e..da16209 100644
     w->render = [_pipeline retain];
     w->vcount = _vhigh > _fhigh ? _vhigh : _fhigh;
     w->count = _fhigh;
-@@ -1973,25 +3344,55 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1973,13 +3347,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BG_LOG("draw: texture slot %u was not bound; a zero texture stands in\n", idx);
     }
     w->color_count = _ncolor;
@@ -3357,8 +3359,7 @@ index b3a614e..da16209 100644
     w->primitive = prim; w->vstart = start; w->vcount_verts = count; w->instances = inst; w->base_instance = bi;
     w->index_buffer = [ib retain]; w->index_type = it; w->index_offset = io; w->base_vertex = bv;
     [_cb bgRecord:w];
- }
- - (void)drawPrimitives:(NSUInteger)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)c
+@@ -1988,12 +3368,36 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  { [self bgRecordDraw:p start:s count:c instances:1 indexBuffer:nil indexType:0 indexOffset:0 baseVertex:0 baseInstance:0]; }
  - (void)drawPrimitives:(NSUInteger)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)c instanceCount:(NSUInteger)n
  { [self bgRecordDraw:p start:s count:c instances:n indexBuffer:nil indexType:0 indexOffset:0 baseVertex:0 baseInstance:0]; }
@@ -3369,10 +3370,10 @@ index b3a614e..da16209 100644
  - (void)drawIndexedPrimitives:(NSUInteger)p indexCount:(NSUInteger)c indexType:(NSUInteger)t indexBuffer:(id)b indexBufferOffset:(NSUInteger)o
                  instanceCount:(NSUInteger)n
  { [self bgRecordDraw:p start:0 count:c instances:n indexBuffer:b indexType:t indexOffset:o baseVertex:0 baseInstance:0]; }
+-- (void)endEncoding { [super endEncoding]; }
 +- (void)drawIndexedPrimitives:(NSUInteger)p indexCount:(NSUInteger)c indexType:(NSUInteger)t indexBuffer:(id)b indexBufferOffset:(NSUInteger)o
 +                instanceCount:(NSUInteger)n baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi
 +{ [self bgRecordDraw:p start:0 count:c instances:n indexBuffer:b indexType:t indexOffset:o baseVertex:bv baseInstance:bi]; }
--- (void)endEncoding { [super endEncoding]; }
 +- (void)endEncoding
 +{
 +   for (unsigned i = 0; i < _ncolor; i++) {
@@ -3385,8 +3386,8 @@ index b3a614e..da16209 100644
 +         w->t_sslice = _color_slice[i];
 +         w->t_dlevel = _resolve_level[i];
 +         w->t_dslice = _resolve_slice[i];
-+         w->t_size[0] = [_resolve[i] width];
-+         w->t_size[1] = [_resolve[i] height];
++         w->t_size[0] = [(BGMTLTexture *)_resolve[i] width];
++         w->t_size[1] = [(BGMTLTexture *)_resolve[i] height];
 +         w->t_size[2] = 1;
 +         [_cb bgRecord:w];
 +      }
@@ -3394,6 +3395,8 @@ index b3a614e..da16209 100644
 +   [super endEncoding];
 +}
  @end
+ 
+ // ---- GPU state, as the kernel reports it (SWEET_GPU_SEL_INFO). ABI minor 1 and 2 are both served: only flags & 3 is read (bit0 ready,
 diff --git a/test/bg_render.metal b/test/bg_render.metal
 index 4c7d2f6..c133c4c 100644
 --- a/test/bg_render.metal
