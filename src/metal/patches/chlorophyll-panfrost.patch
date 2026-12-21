@@ -26,7 +26,7 @@ index 004d327..f7ad57e 100644
        /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
        if (n->num < 5) {
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..490c20a 100644
+index 67912be..4aefe8c 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -94,7 +94,16 @@ index 67912be..490c20a 100644
     struct rwa_texture_shape shape;
     const char *format_name;         /* the MTLPixelFormat, spelled out */
     unsigned layers;                 /* array slices, or the six faces of a cube */
-@@ -245,9 +279,11 @@ struct rwa_texture {
+@@ -240,14 +274,20 @@ struct rwa_texture {
+     * lenient one.
+     */
+    bool shader_read, shader_write;
++   /* Begonia 968j: zero-copy texture view (newTextureViewWithPixelFormat:...) sharing parent->res. */
++   bool is_view;
++   enum pipe_format view_format;
++   unsigned base_level, base_layer;
+ 
+    /* Bergamota: the kernel's BO handle when the memory is an IOSurface (rwa_texture_from_surface), for the clean+invalidate that makes the GPU's
      * pixels visible to whoever composites the surface (rwa_texture_flush_surface) */
     unsigned surface_handle;
  
@@ -109,7 +118,7 @@ index 67912be..490c20a 100644
  };
  
  /* the libdrm stand-in's IOSurface calls (gpu/freedreno-sweet/sweet_drm.c); struct sweet_gpu_surface_bo, first 48 bytes (ABI minor 0 layout,
-@@ -496,6 +532,41 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -496,6 +536,41 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
      */
     NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
              type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
@@ -151,7 +160,7 @@ index 67912be..490c20a 100644
  }
  
  struct rwa_device *
-@@ -523,30 +594,56 @@ rwa_device_open(char *why, size_t why_size)
+@@ -523,30 +598,56 @@ rwa_device_open(char *why, size_t why_size)
     bool software = debug_get_bool_option("RWA_SOFTWARE", false);
     device->software = software;
  
@@ -225,7 +234,7 @@ index 67912be..490c20a 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -654,6 +751,8 @@ rwa_device_close(struct rwa_device *device)
+@@ -654,6 +755,8 @@ rwa_device_close(struct rwa_device *device)
  {
     if (!device)
        return;
@@ -234,7 +243,7 @@ index 67912be..490c20a 100644
     if (device->default_sampler)
        device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
     device->pipe->destroy(device->pipe);
-@@ -921,6 +1020,19 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+@@ -921,6 +1024,19 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     { 553, "MTLPixelFormatBGRA10_XR_sRGB (as RGBA16Float)", PIPE_FORMAT_R16G16B16A16_FLOAT },
     { 554, "MTLPixelFormatBGR10_XR (as BGRA8)",         PIPE_FORMAT_B8G8R8A8_UNORM },
     { 555, "MTLPixelFormatBGR10_XR_sRGB (as BGRA8 sRGB)", PIPE_FORMAT_B8G8R8A8_SRGB },
@@ -254,7 +263,7 @@ index 67912be..490c20a 100644
     { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
     { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
     { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
-@@ -1148,9 +1260,9 @@ struct rwa_surface_import {
+@@ -1148,9 +1264,9 @@ struct rwa_surface_import {
   * orders work on a reused resource exactly as on a long-lived one. Imported surfaces are never pooled. Entries go after
   * 2 s; at most TEX_POOL_N of them and TEX_POOL_BYTES in all. RWA_TEX_POOL=0 turns it off.
   */
@@ -267,7 +276,7 @@ index 67912be..490c20a 100644
  static struct {
     struct rwa_device *dev;
     struct pipe_resource *res;
-@@ -1646,12 +1758,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+@@ -1646,12 +1762,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
         * is cached per surface ID together with a reference to the first resource made from it, which keeps that GEM handle
         * open, so a later import of the same surface asks the kernel nothing and freedreno's handle table hands back the same
         * BO. IOSurface IDs come from an increasing counter; the size and pixel format are part of the key besides. */
@@ -291,7 +300,7 @@ index 67912be..490c20a 100644
           if (sbo_cache[k].res && sbo_cache[k].dev == device && sbo_cache[k].id == import->id && sbo_cache[k].w == width &&
               sbo_cache[k].h == height && sbo_cache[k].f == fmt->pipe) { sbo_slot = k; break; }
           if (!sbo_cache[k].res || sbo_cache[k].used < sbo_cache[sbo_victim].used) sbo_victim = k;
-@@ -1791,6 +1910,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+@@ -1791,6 +1914,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     return texture;
  }
  
@@ -310,7 +319,67 @@ index 67912be..490c20a 100644
  struct rwa_texture *
  rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                     char *why, size_t why_size)
-@@ -1835,6 +1966,36 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
+@@ -1798,6 +1933,59 @@ rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *sh
+    return texture_of_shape(device, shape, NULL, why, why_size);
+ }
+ 
++/* Begonia 968j: zero-copy Metal texture view over an existing rwa_texture's pipe_resource
++ * (reinterpreting pixel format such as BGRA8 <-> BGRA8_sRGB, sub-mip/slice range, or swizzle). */
++struct rwa_texture *
++rwa_texture_view(struct rwa_texture *parent, unsigned pixel_format_mtl, unsigned type,
++                 unsigned base_level, unsigned level_count,
++                 unsigned base_layer, unsigned layer_count,
++                 const unsigned char *swz, char *why, size_t why_size)
++{
++   if (!parent || !parent->res || !parent->device) {
++      say(why, why_size, "texture view: no parent texture");
++      return NULL;
++   }
++   const struct rwa_pixel_format *fmt = pixel_format(pixel_format_mtl);
++   if (!fmt) {
++      say(why, why_size, "texture view: pixel format %u is %s", pixel_format_mtl,
++          pixel_format_refusal(pixel_format_mtl));
++      return NULL;
++   }
++   struct rwa_texture *v = calloc(1, sizeof(*v));
++   if (!v) {
++      say(why, why_size, "texture view: out of memory");
++      return NULL;
++   }
++   v->device = parent->device;
++   pipe_resource_reference(&v->res, parent->res);
++   v->is_view = true;
++   v->view_format = fmt->pipe;
++   v->base_level = parent->base_level + base_level;
++   v->base_layer = parent->base_layer + base_layer;
++   v->shape = parent->shape;
++   v->shape.pixel_format = pixel_format_mtl;
++   if (type != (unsigned)-1)
++      v->shape.type = type;
++   v->shape.width = u_minify(parent->shape.width, base_level);
++   v->shape.height = u_minify(parent->shape.height, base_level);
++   v->shape.depth = u_minify(parent->shape.depth, base_level);
++   v->shape.mip_levels = level_count ? level_count : (parent->shape.mip_levels > base_level ? parent->shape.mip_levels - base_level : 1);
++   v->layers = layer_count ? layer_count : (parent->layers > base_layer ? parent->layers - base_layer : 1);
++   v->shape.array_length = v->layers;
++   v->format_name = fmt->name;
++   v->shader_read = parent->shader_read;
++   v->shader_write = parent->shader_write;
++   v->surface_handle = parent->surface_handle;
++   if (swz) {
++      memcpy(v->swz, swz, 4);
++      v->has_swz = !(swz[0] == 0 && swz[1] == 1 && swz[2] == 2 && swz[3] == 3);
++   } else if (parent->has_swz) {
++      memcpy(v->swz, parent->swz, 4);
++      v->has_swz = true;
++   }
++   return v;
++}
++
+ struct rwa_texture *
+ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
+@@ -1835,6 +2023,36 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
   * the GPU wrote (no cache maintenance, no wait). QuartzCore copies its framebuffer into a texture for every backdrop blur; done
   * on the CPU that read stale cache lines (white materials) or needed a full clean of a 10 MB surface. Refuses (-1, the caller
   * copies on the CPU instead) when the formats are not copy-compatible. */
@@ -347,7 +416,7 @@ index 67912be..490c20a 100644
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -1847,6 +2008,32 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+@@ -1847,6 +2065,32 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
     struct pipe_box box;
     u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
     struct pipe_context *pipe = src->device->pipe;
@@ -380,7 +449,7 @@ index 67912be..490c20a 100644
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -1861,30 +2048,10 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture)
+@@ -1861,30 +2105,10 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture)
     if (!texture || !texture->res || texture->res->last_level == 0)
        return -1;
     struct pipe_resource *res = texture->res;
@@ -415,7 +484,7 @@ index 67912be..490c20a 100644
  }
  
  /* Unbind the framebuffer if it holds this texture, before its surface (and the resource under it) goes. */
-@@ -1899,6 +2066,69 @@ fb_release_texture(struct rwa_device *device, struct rwa_texture *t)
+@@ -1899,6 +2123,74 @@ fb_release_texture(struct rwa_device *device, struct rwa_texture *t)
     device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
     memset(device->fb_color, 0, sizeof(device->fb_color));
     device->fb_depth = NULL;
@@ -427,18 +496,23 @@ index 67912be..490c20a 100644
 +static struct pipe_surface *
 +texture_surface(struct rwa_texture *t, unsigned level, unsigned slice)
 +{
-+   if (!t || !t->res || level > t->res->last_level || slice >= t->layers)
++   if (!t || !t->res)
 +      return NULL;
++   unsigned rl = t->base_level + level;
++   unsigned rs = t->base_layer + slice;
++   if (rl > t->res->last_level || slice >= t->layers)
++      return NULL;
++   enum pipe_format fmt = t->view_format ? t->view_format : t->res->format;
 +   for (unsigned i = 0; i < t->nsurfaces; i++) {
 +      struct pipe_surface *s = t->surfaces[i];
-+      if (s && s->u.tex.level == level && s->u.tex.first_layer == slice && s->u.tex.last_layer == slice)
++      if (s && s->format == fmt && s->u.tex.level == rl && s->u.tex.first_layer == rs && s->u.tex.last_layer == rs)
 +         return s;
 +   }
 +   struct pipe_surface tmpl = {
-+      .format = t->res->format,
-+      .u.tex.level = level,
-+      .u.tex.first_layer = slice,
-+      .u.tex.last_layer = slice,
++      .format = fmt,
++      .u.tex.level = rl,
++      .u.tex.first_layer = rs,
++      .u.tex.last_layer = rs,
 +   };
 +   struct pipe_surface *s = t->device->pipe->create_surface(t->device->pipe, t->res, &tmpl);
 +   if (!s)
@@ -485,7 +559,7 @@ index 67912be..490c20a 100644
  }
  
  
-@@ -1908,9 +2138,11 @@ rwa_texture_destroy(struct rwa_texture *texture)
+@@ -1908,9 +2200,11 @@ rwa_texture_destroy(struct rwa_texture *texture)
     if (!texture)
        return;
     /* The framebuffer may still hold its surface (draws leave it bound): let go of it first. */
@@ -499,7 +573,16 @@ index 67912be..490c20a 100644
     }
     argbuf_scrub(texture->device, NULL, texture, NULL);
     /* The view first: it holds a reference of its own on the resource. Nothing has to
-@@ -3848,10 +4080,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+@@ -1919,7 +2213,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
+     * the moment the last reference went, which is the same trap delete_compute_state
+     * below is about.
+     */
+-   if (!texture->surface_handle && texture->res &&
++   if (!texture->surface_handle && !texture->is_view && texture->res &&
+        tex_pool_put(texture->device, texture->res, texture->view)) {
+       free(texture);          /* the pool holds the resource's reference and the view now */
+       return;
+@@ -3848,10 +4142,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
  
           if (!member) {
              if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
@@ -514,7 +597,7 @@ index 67912be..490c20a 100644
              }
              b = bindings->buffers[r->index];
              /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
-@@ -4027,11 +4259,31 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4027,11 +4321,31 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           switch (r->kind) {
           case AIR_RESOURCE_DEVICE_BUFFER:
           case AIR_RESOURCE_CONSTANT_BUFFER:
@@ -551,10 +634,21 @@ index 67912be..490c20a 100644
              break;
           case AIR_RESOURCE_TEXTURE:
           case AIR_RESOURCE_IMAGE:
-@@ -4133,6 +4385,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4132,7 +4446,20 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+           */
           if (!t->view) {
              struct pipe_sampler_view tmpl = { 0 };
-             u_sampler_view_default_template(&tmpl, t->res, t->res->format);
+-            u_sampler_view_default_template(&tmpl, t->res, t->res->format);
++            enum pipe_format vf = t->view_format ? t->view_format : t->res->format;
++            u_sampler_view_default_template(&tmpl, t->res, vf);
++            if (t->is_view) {
++               tmpl.u.tex.first_level = t->base_level;
++               tmpl.u.tex.last_level = MIN2(t->res->last_level,
++                                            t->base_level + (t->shape.mip_levels ? t->shape.mip_levels - 1 : 0));
++               tmpl.u.tex.first_layer = t->base_layer;
++               tmpl.u.tex.last_layer = MIN2(t->res->array_size - 1,
++                                            t->base_layer + (t->layers ? t->layers - 1 : 0));
++            }
 +            if (t->has_swz) {   /* Loxy 964: Metal's texture swizzle (it was ignored: channels swapped) */
 +               tmpl.swizzle_r = t->swz[0]; tmpl.swizzle_g = t->swz[1];
 +               tmpl.swizzle_b = t->swz[2]; tmpl.swizzle_a = t->swz[3];
@@ -562,7 +656,31 @@ index 67912be..490c20a 100644
              t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
              if (!t->view) {
                 say(why, why_size, "%s would not make a sampler view of the %s bound at "
-@@ -4225,13 +4481,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4148,7 +4475,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+       case AIR_RESOURCE_IMAGE:
+          images[r->index] = (struct pipe_image_view){
+             .resource = t->res,
+-            .format = t->res->format,
++            .format = t->view_format ? t->view_format : t->res->format,
+             /* what the shader does with it, from the metadata rather than assumed: a
+              * read-write image told it is write-only reads zeros on some drivers.
+              */
+@@ -4156,10 +4483,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+                       (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
+             .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
+                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
+-            .u.tex.level = 0,
+-            .u.tex.first_layer = 0,
+-            .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? t->res->depth0
+-                                                              : t->layers) - 1,
++            .u.tex.level = t->base_level,
++            .u.tex.first_layer = t->base_layer,
++            .u.tex.last_layer = t->base_layer + (t->shape.type == RWA_TYPE_3D ? t->res->depth0
++                                                                              : t->layers) - 1,
+          };
+          num_images = MAX2(num_images, r->index + 1);
+          break;
+@@ -4225,13 +4552,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
        }
     }
  
@@ -583,7 +701,7 @@ index 67912be..490c20a 100644
           int sidx = info->tex_sampler[t];
           if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
              samplers[t] = orig[sidx];
-@@ -4405,6 +4666,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -4405,6 +4737,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
        .grid = { groups[0], groups[1], groups[2] },
     };
     pipe->launch_grid(pipe, &grid);
@@ -591,7 +709,7 @@ index 67912be..490c20a 100644
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
      * say which dispatch did not come back -- and because the buffers are mapped the
-@@ -4431,6 +4693,7 @@ rwa_flush(struct rwa_device *device)
+@@ -4431,6 +4764,7 @@ rwa_flush(struct rwa_device *device)
  {
     struct pipe_fence_handle *fence = NULL;
     device->pipe->flush(device->pipe, &fence, 0);
@@ -599,7 +717,7 @@ index 67912be..490c20a 100644
     return (struct rwa_fence *)fence;
  }
  
-@@ -5193,6 +5456,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+@@ -5193,6 +5527,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
      * -- the same trap delete_compute_state is about.
      */
     state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
@@ -607,7 +725,7 @@ index 67912be..490c20a 100644
     state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
     free(state);
  }
-@@ -7112,6 +7376,7 @@ rwa_render_destroy(struct rwa_render *render)
+@@ -7112,6 +7447,7 @@ rwa_render_destroy(struct rwa_render *render)
        pipe->set_vertex_buffers(pipe, 0, NULL);
        pipe->delete_vertex_elements_state(pipe, render->velem);
     }
@@ -615,7 +733,7 @@ index 67912be..490c20a 100644
     if (render->vbuf)
        pipe_resource_reference(&render->vbuf, NULL);
  
-@@ -7190,9 +7455,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7190,9 +7526,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
           say(why, why_size, "colour attachment %u (%s) was made without MTLTextureUsageRenderTarget", i, t->format_name);
           goto fail;
        }
@@ -634,7 +752,7 @@ index 67912be..490c20a 100644
        fb.cbufs[i] = surf[i];
     }
     if (present == 0 && !clear->depth) {
-@@ -7200,9 +7471,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7200,9 +7542,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
     }
     if (clear->depth) {
        struct rwa_texture *t = clear->depth;
@@ -648,7 +766,7 @@ index 67912be..490c20a 100644
        fb.zsbuf = zsurf;
     }
     fb.width = w;
-@@ -7235,7 +7507,9 @@ fail:
+@@ -7235,7 +7578,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -658,7 +776,7 @@ index 67912be..490c20a 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7444,6 +7718,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7444,6 +7789,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      */
     unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
     unsigned w = 0, h = 0, present = 0;
@@ -667,7 +785,7 @@ index 67912be..490c20a 100644
     for (unsigned i = 0; i < draw->color_count; i++) {
        struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
        char what[48];
-@@ -7451,6 +7727,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7451,6 +7798,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
         * cbuf). The wallpaper poster's passes have one, and failing them tripped its watchdog. */
        if (!t)
           continue;
@@ -689,7 +807,7 @@ index 67912be..490c20a 100644
        snprintf(what, sizeof(what), "colour attachment %u", i);
        if (!attachment_shape_fits(t, samples, what, why, why_size))
           return -1;
-@@ -7465,16 +7756,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7465,16 +7827,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
               render->shape.color_format[i]);
           return -1;
        }
@@ -710,7 +828,7 @@ index 67912be..490c20a 100644
     }
  
     /* The depth/stencil attachment, by the same checks and one more: it is the only
-@@ -7502,8 +7793,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7502,8 +7864,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                              "could be drawn into", t->format_name);
           return -1;
        }
@@ -721,7 +839,7 @@ index 67912be..490c20a 100644
        if (present == 0) {
           w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
           h = th;
-@@ -7530,7 +7821,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7530,7 +7892,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     }
  
     /* The framebuffer, from the caller's own textures: each texture's cached surface (texture_surface), so the
@@ -730,7 +848,7 @@ index 67912be..490c20a 100644
      */
     struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
     struct pipe_surface *zsurf = NULL;
-@@ -7541,26 +7832,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7541,26 +7903,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * the next driver rather than by this comment.
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -768,7 +886,7 @@ index 67912be..490c20a 100644
           return -1;
        }
        fb.zsbuf = zsurf;
-@@ -7577,17 +7870,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,17 +7941,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -796,7 +914,7 @@ index 67912be..490c20a 100644
        pipe->texture_barrier(pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
  
     /* The viewport, and now its z as well. Gallium's window depth is
-@@ -7597,23 +7899,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7597,23 +7970,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * freedreno hands exactly that to GRAS_CL_Z_CLAMP). The default is { 0, 1 }, the
      * identity, which is the 1.0/0.0 every draw before depth existed used.
      */
@@ -840,7 +958,7 @@ index 67912be..490c20a 100644
  
     {
        /* Chlorophyll: Metal's scissor test (see rwa_draw.scissor), clamped to the attachment as Metal requires. */
-@@ -7624,24 +7931,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7624,24 +8002,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           unsigned y1 = MIN2((uint64_t)draw->scissor[1] + draw->scissor[3], h);
           sc = (struct pipe_scissor_state){ .minx = x0, .miny = y0, .maxx = x1, .maxy = y1 };
        }
@@ -902,7 +1020,7 @@ index 67912be..490c20a 100644
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -7712,7 +8046,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7712,7 +8117,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
      * other order worked; it worked by permission and not by contract.
      */
@@ -915,10 +1033,23 @@ index 67912be..490c20a 100644
  
     struct rwa_bound fbound = { 0 }, vbound = { 0 };
 diff --git a/air/air_metal.h b/air/air_metal.h
-index ee2b232..b004ad0 100644
+index ee2b232..88d1980 100644
 --- a/air/air_metal.h
 +++ b/air/air_metal.h
-@@ -184,6 +184,7 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
+@@ -138,6 +138,12 @@ struct rwa_texture_shape {
+ struct rwa_texture *rwa_texture_create(struct rwa_device *device,
+ 				       const struct rwa_texture_shape *shape,
+ 				       char *why, size_t why_size);
++struct rwa_texture *rwa_texture_view(struct rwa_texture *parent,
++				     unsigned pixel_format, unsigned type,
++				     unsigned base_level, unsigned level_count,
++				     unsigned base_layer, unsigned layer_count,
++				     const unsigned char *swz,
++				     char *why, size_t why_size);
+ void rwa_texture_destroy(struct rwa_texture *texture);
+ /* Bergamota: after the GPU work that wrote an IOSurface-backed texture has finished, make its pixels visible to the compositor. */
+ int rwa_texture_flush_surface(struct rwa_texture *texture);
+@@ -184,6 +190,7 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
   * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
   * of 0 means tightly packed. 0, or -1 and a sentence.
   */
@@ -926,7 +1057,7 @@ index ee2b232..b004ad0 100644
  int rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
  		      const unsigned origin[3], const unsigned size[3], const void *bytes,
  		      size_t stride, char *why, size_t why_size);
-@@ -583,6 +584,7 @@ struct rwa_fence;
+@@ -583,6 +590,7 @@ struct rwa_fence;
  struct rwa_fence *rwa_flush(struct rwa_device *device);
  int rwa_fence_wait(struct rwa_device *device, struct rwa_fence *fence, char *why, size_t why_size);
  void rwa_fence_release(struct rwa_device *device, struct rwa_fence *fence);
@@ -934,7 +1065,7 @@ index ee2b232..b004ad0 100644
  int rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                       struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3]);
  /* Chlorophyll: generateMipmapsForTexture on the GPU, levels 1..last from level 0 (0 or -1). */
-@@ -1317,6 +1319,15 @@ struct rwa_draw {
+@@ -1317,6 +1325,15 @@ struct rwa_draw {
  	 * left origin, which is Gallium's window space under this library's flipped
  	 * viewport. Appended, like the fields above. */
  	const unsigned *scissor;
@@ -950,7 +1081,7 @@ index ee2b232..b004ad0 100644
  };
  
  int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -1337,6 +1348,10 @@ struct rwa_clear {
+@@ -1337,6 +1354,10 @@ struct rwa_clear {
  	struct rwa_texture *depth;
  	const float *clear_depth;
  	const unsigned *clear_stencil;
@@ -961,11 +1092,154 @@ index ee2b232..b004ad0 100644
  };
  int rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char *why, size_t why_size);
  
+diff --git a/air/air_private.h b/air/air_private.h
+index f575f68..d55b968 100644
+--- a/air/air_private.h
++++ b/air/air_private.h
+@@ -192,6 +192,13 @@ struct air_ctx {
+     */
+    nir_deref_instr **ret_fields;
+    unsigned num_ret_fields;
++   /* Begonia 968j: pointer leaves returned inside a struct (e.g. CoreImage's
++    * airstitcher._ci_sampler_builder returning {texture2d, sampler, ptr addrspace(2), float2}).
++    * Each pointer leaf records its resolution here (with offset=NULL) while any byte offset
++    * travels through ret_fields[L] (a uint32 temp) or ret_ptr_const_off[L] when constant. */
++   struct air_val **ret_ptrs;
++   uint8_t *ret_ptr_off_kind;   /* 0=no offset, 1=dynamic via ret_fields[L], 2=const in ret_ptr_const_off[L] */
++   uint32_t *ret_ptr_const_off;
+ 
+    /* What each module global resolves to, decided once (plan_globals) and
+     * turned into a value in whichever function needs it (materialise_globals).
 diff --git a/air/air_to_nir.c b/air/air_to_nir.c
-index d452c3a..1139618 100644
+index d452c3a..a0a145a 100644
 --- a/air/air_to_nir.c
 +++ b/air/air_to_nir.c
-@@ -1797,6 +1797,18 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+@@ -208,6 +208,12 @@ ret_member_is_number(const struct air_type *m)
+    return sc->kind == AIR_TYPE_INT || air_type_is_float(sc);
+ }
+ 
++static bool
++ret_member_is_ptr(const struct air_type *m)
++{
++   return m && m->kind == AIR_TYPE_POINTER;
++}
++
+ /* Bergamota: an aggregate return (a struct, an array, nested: Mercury's `metal::matrix` is a struct of [3 x <3 x float>]) travels as one out-parameter
+  * per NUMBER leaf, the leaves taken in tree order; leaves that are not numbers have no parameter. */
+ static bool
+@@ -232,6 +238,57 @@ ret_leaf_types(const struct air_type *t, const struct air_type **out, unsigned *
+    }
+ }
+ 
++static bool
++ret_store_ptr_slot(struct air_ctx *c, unsigned L, nir_deref_instr *deref, const struct air_val *v)
++{
++   if (!v) {
++      if (deref)
++         nir_store_deref(&c->b, deref, nir_imm_int(&c->b, 0), 1);
++      return true;
++   }
++   if (v->kind != AIR_VAL_PTR)
++      return air_error(c, "instruction: leaf %u of a returned aggregate is not a resolvable pointer, from a function called in the module", L);
++   struct air_ptr base = v->ptr;
++   base.offset = NULL;
++   if (!c->ret_ptrs[L]) {
++      c->ret_ptrs[L] = air_val_ptr(c, base);
++      if (v->ptr.offset) {
++         if (nir_src_is_const(nir_src_for_ssa(v->ptr.offset))) {
++            c->ret_ptr_off_kind[L] = 2;
++            c->ret_ptr_const_off[L] = (uint32_t)nir_src_as_uint(nir_src_for_ssa(v->ptr.offset));
++         } else {
++            c->ret_ptr_off_kind[L] = 1;
++         }
++         if (deref)
++            nir_store_deref(&c->b, deref, v->ptr.offset, 1);
++      } else {
++         c->ret_ptr_off_kind[L] = 0;
++         if (deref)
++            nir_store_deref(&c->b, deref, nir_imm_int(&c->b, 0), 1);
++      }
++   } else {
++      const struct air_ptr *prev = &c->ret_ptrs[L]->ptr;
++      if (prev->class != base.class || prev->binding != base.binding || prev->is_image != base.is_image)
++         return air_error(c, "instruction: leaf %u returns two different pointers across return paths", L);
++      if (v->ptr.offset) {
++         if (deref)
++            nir_store_deref(&c->b, deref, v->ptr.offset, 1);
++         if (c->ret_ptr_off_kind[L] == 2 && nir_src_is_const(nir_src_for_ssa(v->ptr.offset)) &&
++             c->ret_ptr_const_off[L] == (uint32_t)nir_src_as_uint(nir_src_for_ssa(v->ptr.offset))) {
++            /* same constant offset on both paths */
++         } else {
++            c->ret_ptr_off_kind[L] = 1;
++         }
++      } else {
++         if (deref)
++            nir_store_deref(&c->b, deref, nir_imm_int(&c->b, 0), 1);
++         if (c->ret_ptr_off_kind[L] != 0)
++            c->ret_ptr_off_kind[L] = 1;
++      }
++   }
++   return true;
++}
++
+ static bool
+ ret_store_leaves(struct air_ctx *c, const struct air_type *t, const struct air_val *v, unsigned *idx)
+ {
+@@ -246,7 +303,11 @@ ret_store_leaves(struct air_ctx *c, const struct air_type *t, const struct air_v
+       return true;
+    }
+    unsigned L = (*idx)++;
+-   if (L >= c->num_ret_fields || !c->ret_fields[L] || !v)
++   if (L >= c->num_ret_fields)
++      return true;
++   if (ret_member_is_ptr(t) && c->ret_ptrs)
++      return ret_store_ptr_slot(c, L, c->ret_fields[L], v);
++   if (!c->ret_fields[L] || !v)
+       return true;
+    if (v->kind != AIR_VAL_SSA)
+       return air_error(c, "instruction: leaf %u of a returned aggregate is not a number, from a function called in the module", L);
+@@ -255,16 +316,37 @@ ret_store_leaves(struct air_ctx *c, const struct air_type *t, const struct air_v
+ }
+ 
+ static struct air_val *
+-ret_build_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fields, unsigned *idx)
++ret_build_ptr_slot(struct air_ctx *c, struct air_val *base_v, uint8_t off_kind, uint32_t const_off, nir_variable *off_var)
++{
++   if (!base_v)
++      return NULL;
++   struct air_ptr p = base_v->ptr;
++   if (off_kind == 2)
++      p.offset = nir_imm_int(&c->b, const_off);
++   else if (off_kind == 1 && off_var)
++      p.offset = nir_load_var(&c->b, off_var);
++   else
++      p.offset = NULL;
++   return air_val_ptr(c, p);
++}
++
++static struct air_val *
++ret_build_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fields,
++                 struct air_val **ret_ptrs, const uint8_t *ret_off_kind, const uint32_t *ret_const_off,
++                 unsigned *idx)
+ {
+    if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+       unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+       struct air_val *agg = air_val_agg(c, n);
+       for (unsigned i = 0; i < n; i++)
+-         agg->elems[i] = ret_build_leaves(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, fields, idx);
++         agg->elems[i] = ret_build_leaves(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
++                                          fields, ret_ptrs, ret_off_kind, ret_const_off, idx);
+       return agg;
+    }
+-   nir_variable *f = fields[(*idx)++];
++   unsigned L = (*idx)++;
++   if (ret_member_is_ptr(t) && ret_ptrs)
++      return ret_build_ptr_slot(c, ret_ptrs[L], ret_off_kind[L], ret_const_off[L], fields[L]);
++   nir_variable *f = fields[L];
+    return f ? air_val_ssa(c, nir_load_var(&c->b, f)) : NULL;
+ }
+ 
+@@ -1797,6 +1879,18 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        md_key_int(node, "air.address_space", &as);
        md_key_int(node, "air.location_index", &index);
        md_key_int(node, "air.buffer_size", &size);
@@ -984,7 +1258,7 @@ index d452c3a..1139618 100644
        bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
        bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
  
-@@ -2532,6 +2544,39 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+@@ -2532,6 +2626,39 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
           res = nir_unpack_32_2x16(&c->b, x);
        else if (sn == 2 && sb == 16 && dn == 1 && db == 32)
           res = nir_pack_32_2x16(&c->b, x);
@@ -1024,6 +1298,248 @@ index d452c3a..1139618 100644
        else
           return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
                               "which is a repacking this frontend does not do",
+@@ -3073,6 +3200,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
+       return ret_store_leaves(c, in->operands[0]->type, v, &L);
+    }
+    if (c->ret_deref) {
++      if (in->operands[0]->type && in->operands[0]->type->kind == AIR_TYPE_POINTER && c->ret_ptrs)
++         return ret_store_ptr_slot(c, 0, c->ret_deref, v);
+       nir_def *d = air_get_ssa(c, in->operands[0]);
+       if (!d)
+          return air_error(c, "instruction: a return of a value this cannot put in a "
+@@ -3715,7 +3844,8 @@ ptr_offset_arg(struct air_val **argv, unsigned i)
+ 
+ static nir_function *
+ translate_callee(struct air_ctx *c, const struct air_function *f,
+-                 struct air_val **argv, bool *is_param)
++                 struct air_val **argv, bool *is_param,
++                 struct air_val ***out_ret_ptrs, uint8_t **out_ret_off_kind, uint32_t **out_ret_const_off)
+ {
+    /* A texture, sampler or buffer argument is not a value in this frontend: it
+     * is resolved at translation time into a binding, and tex_handle wants an
+@@ -3728,7 +3858,27 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+     * nir_def of the CALLER's impl, and using it here would be the same
+     * cross-function def/use that the globals used to cause.
+     */
+-   bool specialised = false;
++   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
++   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
++   bool ret_struct = has_ret && ret_is_agg(rt);
++   bool ret_ptr_bare = has_ret && !ret_struct && ret_member_is_ptr(rt);
++   const struct air_type *rleaf[512];
++   unsigned nleaves_ret = 0;
++   bool ret_has_ptrs = ret_ptr_bare;
++   if (ret_struct) {
++      ret_leaf_types(rt, NULL, &nleaves_ret);
++      if (nleaves_ret > 512) {
++         air_error(c, "instruction: a returned aggregate of %u leaves, which is too many to pass", nleaves_ret);
++         return NULL;
++      }
++      nleaves_ret = 0;
++      ret_leaf_types(rt, rleaf, &nleaves_ret);
++      for (unsigned i = 0; i < nleaves_ret; i++)
++         if (ret_member_is_ptr(rleaf[i]))
++            ret_has_ptrs = true;
++   }
++
++   bool specialised = ret_has_ptrs;
+    for (unsigned i = 0; i < f->num_args; i++) {
+       /* A struct holding a pointer counts as one too: CoreImage passes a
+        * texture and a sampler as metal::texture2d and metal::sampler, which
+@@ -3766,31 +3916,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+       return NULL;
+    }
+ 
+-   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
+-   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
+-   /* A struct return takes one out-parameter per member rather than one for the
+-    * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
+-    * around such a function -- `tail call fastcc`, then extractvalue of each
+-    * field -- and before this they stopped at the call with "an aggregate where
+-    * a number belongs", which was emit_return inside the callee asking for the
+-    * returned struct as a register.
+-    */
+-   bool ret_struct = has_ret && ret_is_agg(rt);
+-   const struct air_type *rleaf[512];
+-   unsigned nleaves_ret = 0;
+-   if (ret_struct) {
+-      ret_leaf_types(rt, NULL, &nleaves_ret);
+-      if (nleaves_ret > 512) {
+-         air_error(c, "instruction: a returned aggregate of %u leaves, which is too many to pass", nleaves_ret);
+-         return NULL;
+-      }
+-      nleaves_ret = 0;
+-      ret_leaf_types(rt, rleaf, &nleaves_ret);
+-   }
+    unsigned nret = 0;
+    if (ret_struct) {
+       for (unsigned i = 0; i < nleaves_ret; i++)
+-         nret += ret_member_is_number(rleaf[i]);
++         nret += ret_member_is_number(rleaf[i]) || ret_member_is_ptr(rleaf[i]);
+    } else if (has_ret) {
+       nret = 1;
+    }
+@@ -3811,17 +3940,17 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    const struct glsl_type *ret_glsl = NULL;
+    if (ret_struct) {
+       for (unsigned i = 0; i < nleaves_ret; i++) {
+-         if (!ret_member_is_number(rleaf[i]))
++         if (!ret_member_is_number(rleaf[i]) && !ret_member_is_ptr(rleaf[i]))
+             continue;
+          fn->params[idx++] = (nir_parameter){
+             .num_components = 1, .bit_size = 32,
+             .is_return = true,
+             .mode = nir_var_function_temp,
+-            .type = param_glsl_type(c, rleaf[i]),
++            .type = ret_member_is_ptr(rleaf[i]) ? glsl_uint_type() : param_glsl_type(c, rleaf[i]),
+          };
+       }
+    } else if (has_ret) {
+-      ret_glsl = param_glsl_type(c, rt);
++      ret_glsl = ret_ptr_bare ? glsl_uint_type() : param_glsl_type(c, rt);
+       fn->params[idx++] = (nir_parameter){
+          .num_components = 1, .bit_size = 32,
+          .is_return = true,
+@@ -3869,6 +3998,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    nir_deref_instr *saved_ret = c->ret_deref;
+    nir_deref_instr **saved_ret_fields = c->ret_fields;
+    unsigned saved_num_ret_fields = c->num_ret_fields;
++   struct air_val **saved_ret_ptrs = c->ret_ptrs;
++   uint8_t *saved_ret_ptr_off_kind = c->ret_ptr_off_kind;
++   uint32_t *saved_ret_ptr_const_off = c->ret_ptr_const_off;
+    /* a constant of the caller is a def of the caller's impl, so the place
+     * constants are built belongs to the function being translated, like the
+     * values table above */
+@@ -3889,6 +4021,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    c->ret_deref = NULL;
+    c->ret_fields = NULL;
+    c->num_ret_fields = 0;
++   c->ret_ptrs = NULL;
++   c->ret_ptr_off_kind = NULL;
++   c->ret_ptr_const_off = NULL;
+ 
+    /* this function's own globals, built in its own builder */
+    materialise_globals(c);
+@@ -3901,18 +4036,28 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    if (ret_struct) {
+       c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *, MAX2(nleaves_ret, 1));
+       c->num_ret_fields = nleaves_ret;
++      if (ret_has_ptrs) {
++         c->ret_ptrs = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(nleaves_ret, 1));
++         c->ret_ptr_off_kind = rzalloc_array(c->mem_ctx, uint8_t, MAX2(nleaves_ret, 1));
++         c->ret_ptr_const_off = rzalloc_array(c->mem_ctx, uint32_t, MAX2(nleaves_ret, 1));
++      }
+       unsigned p = 0;
+       for (unsigned i = 0; i < nleaves_ret; i++) {
+-         if (!ret_member_is_number(rleaf[i]))
++         if (!ret_member_is_number(rleaf[i]) && !ret_member_is_ptr(rleaf[i]))
+             continue;
+          c->ret_fields[i] =
+             nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
+                                  nir_var_function_temp,
+-                                 param_glsl_type(c, rleaf[i]), 0);
++                                 ret_member_is_ptr(rleaf[i]) ? glsl_uint_type() : param_glsl_type(c, rleaf[i]), 0);
+       }
+    } else if (has_ret) {
+       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
+                                           nir_var_function_temp, ret_glsl, 0);
++      if (ret_ptr_bare) {
++         c->ret_ptrs = rzalloc_array(c->mem_ctx, struct air_val *, 1);
++         c->ret_ptr_off_kind = rzalloc_array(c->mem_ctx, uint8_t, 1);
++         c->ret_ptr_const_off = rzalloc_array(c->mem_ctx, uint32_t, 1);
++      }
+    }
+    unsigned pidx = nret;
+    unsigned nreal = 0;
+@@ -3940,6 +4085,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    if (ok)
+       ok = translate_body(c);
+ 
++   if (out_ret_ptrs) *out_ret_ptrs = c->ret_ptrs;
++   if (out_ret_off_kind) *out_ret_off_kind = c->ret_ptr_off_kind;
++   if (out_ret_const_off) *out_ret_const_off = c->ret_ptr_const_off;
++
+    c->b = saved_b;
+    c->fn = saved_fn;
+    c->values = sv;
+@@ -3950,6 +4099,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    c->ret_deref = saved_ret;
+    c->ret_fields = saved_ret_fields;
+    c->num_ret_fields = saved_num_ret_fields;
++   c->ret_ptrs = saved_ret_ptrs;
++   c->ret_ptr_off_kind = saved_ret_ptr_off_kind;
++   c->ret_ptr_const_off = saved_ret_ptr_const_off;
+    return ok ? fn : NULL;
+ }
+ 
+@@ -3992,13 +4144,17 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+          return false;
+    }
+ 
+-   nir_function *fn = translate_callee(c, f, argv, is_param);
++   struct air_val **ret_ptrs = NULL;
++   uint8_t *ret_off_kind = NULL;
++   uint32_t *ret_const_off = NULL;
++   nir_function *fn = translate_callee(c, f, argv, is_param, &ret_ptrs, &ret_off_kind, &ret_const_off);
+    if (!fn)
+       return false;   /* translate_callee has said why */
+ 
+    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
+    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
+    bool ret_struct = has_ret && ret_is_agg(rt);
++   bool ret_ptr_bare = has_ret && !ret_struct && ret_member_is_ptr(rt);
+    const struct air_type *rleaf[512];
+    unsigned nleaves_ret = 0;
+    if (ret_struct) {
+@@ -4017,16 +4173,16 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+    unsigned idx = 0;
+    if (ret_struct) {
+       for (unsigned i = 0; i < nleaves_ret; i++) {
+-         if (!ret_member_is_number(rleaf[i]))
++         if (!ret_member_is_number(rleaf[i]) && !ret_member_is_ptr(rleaf[i]))
+             continue;
+          fields[i] = nir_local_variable_create(c->b.impl,
+-                                               param_glsl_type(c, rleaf[i]),
++                                               ret_member_is_ptr(rleaf[i]) ? glsl_uint_type() : param_glsl_type(c, rleaf[i]),
+                                                "callret");
+          call->params[idx++] =
+             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
+       }
+    } else if (has_ret) {
+-      tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "callret");
++      tmp = nir_local_variable_create(c->b.impl, ret_ptr_bare ? glsl_uint_type() : param_glsl_type(c, rt), "callret");
+       call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
+    }
+    /* operand 0 is the callee; the arguments follow it */
+@@ -4055,7 +4211,9 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+ 
+    if (ret_struct) {
+       unsigned L = 0;
+-      air_set(c, &in->base, ret_build_leaves(c, rt, fields, &L));
++      air_set(c, &in->base, ret_build_leaves(c, rt, fields, ret_ptrs, ret_off_kind, ret_const_off, &L));
++   } else if (ret_ptr_bare && ret_ptrs) {
++      air_set(c, &in->base, ret_build_ptr_slot(c, ret_ptrs[0], ret_off_kind[0], ret_const_off[0], tmp));
+    } else if (has_ret) {
+       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
+    }
+@@ -4211,7 +4369,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
+                re->kind != AIR_TYPE_INT))
+       return air_error(c, "library: the return value is neither a scalar nor a vector");
+ 
+-   nir_function *fn = translate_callee(c, f, argv, is_param);
++   nir_function *fn = translate_callee(c, f, argv, is_param, NULL, NULL, NULL);
+    if (!fn)
+       return false;   /* translate_callee has said why */
+ 
+@@ -4890,7 +5048,7 @@ run_static_initializers(struct air_ctx *c)
+           * also why this could not be reached before the reader learnt to read
+           * one.
+           */
+-         nir_function *fn = translate_callee(c, f, NULL, NULL);
++         nir_function *fn = translate_callee(c, f, NULL, NULL, NULL, NULL, NULL);
+          if (!fn)
+             return;   /* translate_callee has said why */
+          nir_builder_instr_insert(&c->b, &nir_call_instr_create(c->nir, fn)->instr);
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
 index 943d9ac..dc7426b 100644
 --- a/inject/bgmtl_inject.m
@@ -1396,7 +1912,7 @@ index d36d906..85d89ee 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..6daa7c2 100644
+index b3a614e..f8d494a 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,8 +18,10 @@
@@ -1570,7 +2086,7 @@ index b3a614e..6daa7c2 100644
  @end
  
  @interface BGMTLComputeEncoder : _MTLCommandEncoder {
-@@ -343,7 +440,22 @@ bg_install_fallback(Class c)
+@@ -343,7 +440,24 @@ bg_install_fallback(Class c)
     const void *_ncBytes; // newTextureWithBytesNoCopy: the caller's memory, refreshed from at each use like _linSrc
     NSUInteger _ncLength;
     void (^_ncDealloc)(void *, NSUInteger);
@@ -1585,6 +2101,8 @@ index b3a614e..6daa7c2 100644
 +   uint64_t _ncGen, _linGen;   // the replay that last refreshed it from _ncBytes / _linSrc (see bg_replay_gen)
 +   uint64_t _ncHash, _linHash; // Begonia 968: content hash to skip unchanged uploads (avoids Panfrost GPU stalls)
 +   BOOL _ncHasHash, _linHasHash;
++   id _parent;                 // Begonia 968j: parent BGMTLTexture for newTextureViewWithPixelFormat:... (retained)
++   NSUInteger _parentLevel, _parentSlice;
 +}
 +- (void)shadowRefreshLocked;
 +- (void)shadowWriteBack;
@@ -1594,7 +2112,7 @@ index b3a614e..6daa7c2 100644
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d;
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d iosurface:(void *)surface plane:(NSUInteger)plane;
  - (struct rwa_texture *)rwaTexture;
-@@ -353,6 +465,8 @@ bg_install_fallback(Class c)
+@@ -353,6 +467,8 @@ bg_install_fallback(Class c)
  @interface BGMTLSampler : _MTLSamplerState {
     BGMTLDevice *_owner;
     struct rwa_sampler *_smp;
@@ -1603,7 +2121,7 @@ index b3a614e..6daa7c2 100644
  }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLSamplerDescriptor *)d;
  - (struct rwa_sampler *)rwaSampler;
-@@ -388,6 +502,10 @@ bg_install_fallback(Class c)
+@@ -388,6 +504,10 @@ bg_install_fallback(Class c)
     unsigned _thigh, _shigh;
     id _color[8];
     unsigned _ncolor;
@@ -1614,7 +2132,7 @@ index b3a614e..6daa7c2 100644
     unsigned _clear_mask;           // colour attachments cleared at the start of the pass
     float _clear_vals[8][4];
     NSMutableArray *_scratch;
-@@ -397,6 +515,8 @@ bg_install_fallback(Class c)
+@@ -397,6 +517,8 @@ bg_install_fallback(Class c)
     unsigned _clear_stencil_v, _stencil_ref[2];
     BOOL _have_range;
     float _range[2];
@@ -1623,7 +2141,7 @@ index b3a614e..6daa7c2 100644
     BOOL _have_scissor;
     unsigned _scissor[4];
  }
-@@ -416,6 +536,36 @@ ensure_protocol(Class cls, const char *proto)
+@@ -416,6 +538,36 @@ ensure_protocol(Class cls, const char *proto)
  }
  
  @implementation BGMTLDevice
@@ -1660,7 +2178,7 @@ index b3a614e..6daa7c2 100644
  
  + (void)load
  {
-@@ -445,6 +595,8 @@ ensure_protocol(Class cls, const char *proto)
+@@ -445,6 +597,8 @@ ensure_protocol(Class cls, const char *proto)
  
  - (void)dealloc
  {
@@ -1669,7 +2187,7 @@ index b3a614e..6daa7c2 100644
     if (_rwa) rwa_device_close(_rwa);
     [super dealloc];
  }
-@@ -464,6 +616,7 @@ ensure_protocol(Class cls, const char *proto)
+@@ -464,6 +618,7 @@ ensure_protocol(Class cls, const char *proto)
  - (id)bgFail:(NSError **)error with:(NSString *)reason
  {
     BG_LOG("refusing: %s\n", [reason UTF8String]);
@@ -1677,7 +2195,7 @@ index b3a614e..6daa7c2 100644
     if (error) *error = [NSError errorWithDomain:@"BGMTL" code:1 userInfo:@{ NSLocalizedDescriptionKey : reason }];
     return nil;
  }
-@@ -553,8 +706,19 @@ ensure_protocol(Class cls, const char *proto)
+@@ -553,8 +708,19 @@ ensure_protocol(Class cls, const char *proto)
  - (void)forwardInvocation:(NSInvocation *)inv
  {
     SEL sel = [inv selector];
@@ -1699,7 +2217,7 @@ index b3a614e..6daa7c2 100644
     NSUInteger len = [[inv methodSignature] methodReturnLength];
     if (len) {
        void *z = calloc(1, len);
-@@ -600,6 +764,7 @@ ensure_protocol(Class cls, const char *proto)
+@@ -600,6 +766,7 @@ ensure_protocol(Class cls, const char *proto)
     return [[BGMTLCommandQueue alloc] initWithBGDevice:self descriptor:use];
  }
  
@@ -1707,7 +2225,7 @@ index b3a614e..6daa7c2 100644
  // -- libraries from files: system metallibs (QuartzCore's default.metallib) are fat wrappers, slice 0 the AIR container
  // ("MTLB"), slice 1 precompiled Apple GPU code. _MTLDevice's own URL/bundle loaders pick the slice through MTLLoader by the
  // device's target architecture, which this device does not have (assertion "Target device architecture is nil"), so the
-@@ -626,6 +791,7 @@ bg_air_slice(NSData *d)
+@@ -626,6 +793,7 @@ bg_air_slice(NSData *d)
     NSData *air = d ? bg_air_slice(d) : nil;
     if (!air) {
        BG_LOG("library %s: %s\n", url.path.UTF8String, d ? "no AIR (MTLB) slice" : "unreadable");
@@ -1715,7 +2233,7 @@ index b3a614e..6daa7c2 100644
        if (error && d)
           *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:1
                                    userInfo:@{ NSLocalizedDescriptionKey : @"no AIR slice in the metallib" }];
-@@ -636,6 +802,7 @@ bg_air_slice(NSData *d)
+@@ -636,6 +804,7 @@ bg_air_slice(NSData *d)
     id lib = ((id (*)(id, SEL, dispatch_data_t, NSError **))objc_msgSend)(self, @selector(newLibraryWithData:error:), dd, error);
     dispatch_release(dd);
     BG_LOG("library %s: AIR slice %lu bytes -> %s\n", url.path.UTF8String, (unsigned long)air.length, lib ? "loaded" : "refused");
@@ -1723,7 +2241,7 @@ index b3a614e..6daa7c2 100644
     return lib;
  }
  
-@@ -724,6 +891,25 @@ bg_air_slice(NSData *d)
+@@ -724,6 +893,25 @@ bg_air_slice(NSData *d)
     return [[BGMTLSampler alloc] initWithBGDevice:self descriptor:d];
  }
  
@@ -1749,7 +2267,7 @@ index b3a614e..6daa7c2 100644
  - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
  {
     static SEL bitcode;
-@@ -758,7 +944,10 @@ bg_air_slice(NSData *d)
+@@ -758,7 +946,10 @@ bg_air_slice(NSData *d)
     shape.sample_count = (unsigned)[descriptor sampleCount];
     for (unsigned i = 0; i < 8; i++) {
        MTLRenderPipelineColorAttachmentDescriptor *a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
@@ -1761,7 +2279,7 @@ index b3a614e..6daa7c2 100644
        if (shape.color_format[i]) shape.color_count = i + 1;
        if (!a) { shape.color_blend[i].write_mask = 0xf; continue; }
        shape.color_blend[i].blending_enabled = [a isBlendingEnabled];
-@@ -796,11 +985,28 @@ bg_air_slice(NSData *d)
+@@ -796,11 +987,28 @@ bg_air_slice(NSData *d)
     char why[512] = { 0 };
     struct rwa_render_info info;
     memset(&info, 0, sizeof(info));
@@ -1795,7 +2313,7 @@ index b3a614e..6daa7c2 100644
     BGMTLRenderPipeline *p = [[BGMTLRenderPipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_render_destroy(r); bg_unlock(); return [self bgFail:error with:@"_MTLRenderPipelineState refused to initialise"]; }
     p->_owner = self; p->_render = r; p->_info = info;
-@@ -813,9 +1019,59 @@ bg_air_slice(NSData *d)
+@@ -813,9 +1021,59 @@ bg_air_slice(NSData *d)
     BG_LOG("render pipeline %s + %s: vertex_buffers=%u fragment_buffers=%u fragment_textures=%u samplers=%u streams=%u\n",
            vertex ? [[vertex name] UTF8String] : "(generated)", [[fragment name] UTF8String], info.vertex_buffers, info.fragment_buffers,
            info.fragment_textures, info.fragment_samplers, info.vertex_streams);
@@ -1855,7 +2373,7 @@ index b3a614e..6daa7c2 100644
  // -- compute pipelines: both of _MTLDevice's entry points go through its (nil) -compiler, so they are ours --
  - (id)bgPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
  {
-@@ -828,10 +1084,24 @@ bg_air_slice(NSData *d)
+@@ -828,10 +1086,24 @@ bg_air_slice(NSData *d)
     if (!air.length) return [self bgFail:error with:@"function has no bitcode"];
     char why[512] = { 0 };
     struct rwa_compute_info info = { 0 };
@@ -1884,7 +2402,7 @@ index b3a614e..6daa7c2 100644
     BGMTLComputePipeline *p = [[BGMTLComputePipeline alloc] initWithDevice:self pipelineStateDescriptor:descriptor];
     if (!p) { bg_lock(); rwa_compute_destroy(c); bg_unlock(); return [self bgFail:error with:@"_MTLComputePipelineState refused to initialise"]; }
     p->_owner = self;
-@@ -863,6 +1133,47 @@ bg_air_slice(NSData *d)
+@@ -863,6 +1135,47 @@ bg_air_slice(NSData *d)
     return s;
  }
  
@@ -1932,7 +2450,7 @@ index b3a614e..6daa7c2 100644
  @end
  
  // ---- buffer ----------------------------------------------------------------------------------------------------------
-@@ -903,7 +1214,16 @@ bg_air_slice(NSData *d)
+@@ -903,7 +1216,16 @@ bg_air_slice(NSData *d)
     if (_deallocator) { _deallocator(_contents, _length); Block_release(_deallocator); }
     [super dealloc];
  }
@@ -1950,7 +2468,7 @@ index b3a614e..6daa7c2 100644
  - (void *)contents { return _contents; }
  - (NSUInteger)length { return _length; }
  - (id)device { return _owner; }
-@@ -933,6 +1253,10 @@ bg_air_slice(NSData *d)
+@@ -933,6 +1255,10 @@ bg_air_slice(NSData *d)
     t->_linBpr = bpr;
     return t;
  }
@@ -1961,7 +2479,7 @@ index b3a614e..6daa7c2 100644
  @end
  
  // ---- pipeline --------------------------------------------------------------------------------------------------------
-@@ -952,14 +1276,28 @@ bg_air_slice(NSData *d)
+@@ -952,14 +1278,28 @@ bg_air_slice(NSData *d)
     self = [super initWithDevice:device descriptor:descriptor];
     if (!self) return nil;
     _owner = device;
@@ -1990,7 +2508,7 @@ index b3a614e..6daa7c2 100644
  @end
  
  @implementation BGMTLCommandBuffer
-@@ -978,11 +1316,36 @@ bg_air_slice(NSData *d)
+@@ -978,11 +1318,36 @@ bg_air_slice(NSData *d)
  }
  - (void)dealloc
  {
@@ -2027,7 +2545,7 @@ index b3a614e..6daa7c2 100644
  - (void)bgRecord:(BGWork *)w { [_work addObject:w]; }
  - (NSInteger)status { return _status; }
  - (NSError *)error { return _error; }
-@@ -1066,8 +1429,10 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1066,8 +1431,10 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  {
     static int on = -1;
     static uint64_t win_start, last_end, n, draws, enc, wait, gap, enc_max, wait_max;
@@ -2038,7 +2556,7 @@ index b3a614e..6daa7c2 100644
     if (win_start == 0) win_start = t_begin;
     uint64_t e = t_flushed - t_begin, w = t_waited - t_flushed;
     if (last_end && t_begin > last_end) gap += t_begin - last_end;
-@@ -1075,27 +1440,89 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1075,27 +1442,89 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     n++; draws += ndraw; enc += e; wait += w;
     if (e > enc_max) enc_max = e;
     if (w > wait_max) wait_max = w;
@@ -2132,7 +2650,7 @@ index b3a614e..6daa7c2 100644
        if (w->kind == BG_WORK_DISPATCH) {
           struct rwa_buffer *bufs[BG_MAX_BINDINGS] = { NULL };
           struct rwa_buffer_bind table[BG_MAX_BINDINGS] = { { NULL, 0 } };
-@@ -1106,11 +1533,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1106,11 +1535,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           }
           struct rwa_texture *texs[BG_MAX_TEX] = { NULL };
           struct rwa_sampler *smps[BG_MAX_TEX] = { NULL };
@@ -2151,7 +2669,7 @@ index b3a614e..6daa7c2 100644
              [self bgFailWith:[NSString stringWithUTF8String:why] code:2];
              break;
           }
-@@ -1120,12 +1553,18 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1120,12 +1555,18 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           struct rwa_clear cl;
           memset(&cl, 0, sizeof(cl));
           cl.color = colors; cl.color_count = w->color_count; cl.color_mask = w->clear_mask;
@@ -2171,7 +2689,7 @@ index b3a614e..6daa7c2 100644
        } else if (w->kind == BG_WORK_DRAW) {
           BGMTLRenderPipeline *rp = (BGMTLRenderPipeline *)w->render;
           struct rwa_buffer *vb[BG_MAX_BINDINGS] = { NULL }, *fb[BG_MAX_BINDINGS] = { NULL };
-@@ -1142,12 +1581,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1142,12 +1583,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           }
           struct rwa_texture *texs[BG_MAX_TEX] = { NULL }, *colors[8] = { NULL };
           struct rwa_sampler *smps[BG_MAX_TEX] = { NULL };
@@ -2192,7 +2710,7 @@ index b3a614e..6daa7c2 100644
           dr.clear_color = w->clear ? w->clear_color : NULL;
           if (w->depth) dr.depth = [(BGMTLTexture *)w->depth rwaTexture];
           if (w->clear_depth_set) dr.clear_depth = &w->clear_depth;
-@@ -1155,6 +1601,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1155,6 +1603,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           if (w->depth_state) dr.depth_stencil = [(BGMTLDepthStencil *)w->depth_state rwaState];
           dr.stencil_reference[0] = w->stencil_ref[0]; dr.stencil_reference[1] = w->stencil_ref[1];
           if (w->have_range) dr.depth_range = w->depth_range;
@@ -2200,7 +2718,7 @@ index b3a614e..6daa7c2 100644
           if (w->have_scissor) dr.scissor = w->scissor;
           dr.vertex = (struct rwa_bindings){ .buffers = vb, .buffer_count = w->vcount };
           dr.fragment = (struct rwa_bindings){ .buffers = fb, .buffer_count = w->count, .textures = texs, .texture_count = w->texture_count,
-@@ -1169,8 +1616,128 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1169,8 +1618,128 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           /* A draw the runtime refuses is skipped and logged, and the rest of the command buffer still runs. Failing the
            * whole command buffer left the frame's later passes undrawn (the wallpaper area black or grey, stale wedges in
            * the poster editor) and counted towards the watchdog that switches Metal off. */
@@ -2330,7 +2848,7 @@ index b3a614e..6daa7c2 100644
           // debugging (/private/var/tmp/bgmtl.dumpatt with the trace): colour 0 right after each blur-chain draw, before any
           // later draw of the pass touches it
           if (bg_trace() && w->color_count && w->color[0] && access("/private/var/tmp/bgmtl.dumpatt", F_OK) == 0 &&
-@@ -1194,8 +1761,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1194,8 +1763,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        } else if (w->kind == BG_WORK_MIPMAPS) {
           if (rwa_texture_generate_mipmaps([(BGMTLTexture *)w->dst rwaTexture]) != 0)
              BG_LOG("blit: generateMipmapsForTexture: no mip chain made\n");
@@ -2341,7 +2859,7 @@ index b3a614e..6daa7c2 100644
                                    (const unsigned[3]){ (unsigned)w->t_sorg[0], (unsigned)w->t_sorg[1], (unsigned)w->t_sorg[2] },
                                    [(BGMTLTexture *)w->dst rwaTexture], (unsigned)w->t_dlevel, (unsigned)w->t_dslice,
                                    (const unsigned[3]){ (unsigned)w->t_dorg[0], (unsigned)w->t_dorg[1], (unsigned)w->t_dorg[2] },
-@@ -1210,12 +1777,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1210,12 +1779,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
              memmove((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, (uint8_t *)[(BGMTLBuffer *)w->src contents] + w->src_off, w->size);
           else
              memset((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, w->fill, w->size);
@@ -2372,7 +2890,7 @@ index b3a614e..6daa7c2 100644
     dispatch_group_enter(_done);
     // In the compositor "scheduled" is reported only when the GPU has FINISHED: the render server hands a framebuffer to the
     // display from the scheduled notification / waitUntilScheduled, and this display path has no GPU write fence on the surface,
-@@ -1231,6 +1816,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1231,6 +1818,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        _status = 3;   // Scheduled
     struct rwa_fence *fence = _status != 5 ? rwa_flush([dev rwa]) : NULL;
     uint64_t t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -2380,7 +2898,7 @@ index b3a614e..6daa7c2 100644
     bg_unlock();
     if (!defer_scheduled) {
        for (void (^h)(id) in _scheduled) h(self);
-@@ -1265,6 +1851,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1265,6 +1853,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           [self bgFailWith:[NSString stringWithUTF8String:w2] code:3];
        else
           _status = 4;   // Completed: the fence has been paid
@@ -2393,7 +2911,7 @@ index b3a614e..6daa7c2 100644
        rwa_fence_release([dev rwa], fence);
        [self bgCompleteFrom:t_begin];
        dispatch_group_leave(_done);
-@@ -1285,18 +1877,76 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1285,18 +1879,76 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     // round trip per attachment per commit over 10 MB surfaces (the largest cost in the first Metal-compositor profiles).
     static int in_compositor = -1;
     if (in_compositor < 0) in_compositor = getenv("BGMTL_BB") != NULL;
@@ -2473,7 +2991,7 @@ index b3a614e..6daa7c2 100644
        // A GPU write does not change an IOSurface's seed, but consumers cache by it: the ES compositor re-uploads a surface it
        // copied only when the seed moved, so a CAMetalLayer drawable (Mercury: three of them in turn) kept showing the frame it
        // held one cycle earlier and animations stepped back and forth. A write lock/unlock is the defined way to bump the seed.
-@@ -1413,6 +2063,15 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1413,6 +2065,15 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        }
     }
     [_presents removeAllObjects];
@@ -2489,7 +3007,7 @@ index b3a614e..6daa7c2 100644
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
  }
-@@ -1468,10 +2127,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1468,10 +2129,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     _offsets[index] = offset;
     if (index + 1 > _highest) _highest = (unsigned)index + 1;
  }
@@ -2534,7 +3052,7 @@ index b3a614e..6daa7c2 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:length < 16 ? 16 : length options:0] autorelease];
     if (!b) { BG_LOG("setBytes: no buffer\n"); return; }
     [_scratch addObject:b];
-@@ -1588,6 +2281,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1588,6 +2283,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  
  // ---- texture / sampler / render pipeline ----------------------------------------------------------------------------
@@ -2570,7 +3088,7 @@ index b3a614e..6daa7c2 100644
  @implementation BGMTLTexture
  + (void)load { ensure_protocol(self, "MTLTexture"); ensure_protocol(self, "MTLTextureImplementation"); }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d
-@@ -1602,7 +2324,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1602,7 +2326,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     self = [super init];
     if (!self) return nil;
     if (![device rwa] || !d) { [self release]; return nil; }
@@ -2580,7 +3098,7 @@ index b3a614e..6daa7c2 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2338,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2340,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -2691,7 +3209,15 @@ index b3a614e..6daa7c2 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,48 +2467,546 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1634,6 +2453,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+    bg_lock(); if (_tex) rwa_texture_destroy(_tex); bg_unlock();
+    if (_surface) CFRelease(_surface);
+    [_linSrc release];
++   [_parent release];
+    if (_ncDealloc) { _ncDealloc((void *)_ncBytes, _ncLength); Block_release(_ncDealloc); }
+    [super dealloc];
+ }
+@@ -1650,48 +2470,549 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -3009,6 +3535,7 @@ index b3a614e..6daa7c2 100644
 +// moves and the kernel cleans the lines for whoever reads the surface next).
 +- (void)shadowWriteBack
 +{
++   if (_parent) { [(BGMTLTexture *)_parent shadowWriteBack]; return; }
 +   if (!_shadow || !_surface || !_tex) return;
 +   if (_ycc) { [self yccWriteBack]; return; }
 +   IOSurfaceRef s = (IOSurfaceRef)_surface;
@@ -3040,7 +3567,7 @@ index b3a614e..6daa7c2 100644
 +   _shadowSeed = IOSurfaceGetSeed(s);   // what is in the surface now is what the shadow holds
 +   _shadowFilled = YES;
 +}
-+- (BOOL)isShadow { return _shadow; }
++- (BOOL)isShadow { return _parent ? [(BGMTLTexture *)_parent isShadow] : _shadow; }
 +/*
 + * Loxy (27 Nov 2026, 952): 414-point UI. iOS draws the iPhone XR canvas (828x1792 at scale 2) and the compositor's
 + * frame is scaled to the 1080x2340 panel here, on the GPU with linear filtering, into a companion IOSurface that the
@@ -3098,6 +3625,7 @@ index b3a614e..6daa7c2 100644
 +
  - (struct rwa_texture *)rwaTextureSampledLocked
  {
++   if (_parent) { [(BGMTLTexture *)_parent rwaTextureSampledLocked]; return _tex; }
 +   if (_shadow && _surface && _tex) {
 +      uint32_t seed = IOSurfaceGetSeed((IOSurfaceRef)_surface);
 +      if (!_shadowFilled || seed != _shadowSeed) {
@@ -3186,6 +3714,7 @@ index b3a614e..6daa7c2 100644
  - (struct rwa_texture *)rwaTexture
  {
 -   if (_ncBytes && _tex) {
++   if (_parent) { [(BGMTLTexture *)_parent rwaTexture]; return _tex; }
 +   if (_shadow) {   // an attachment that loads what the surface holds: the shadow first takes the surface's bytes
        bg_lock();
 -      char why[256] = { 0 };
@@ -3261,7 +3790,80 @@ index b3a614e..6daa7c2 100644
     }
     return _tex;
  }
-@@ -1732,9 +3047,20 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1706,8 +3027,70 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+ - (NSUInteger)textureType { return _shape.type; }
+ - (NSUInteger)usage { return _shape.usage; }
+ - (BOOL)isFramebufferOnly { return NO; }
+-- (id)parentTexture { return nil; }
+-- (id)buffer { return nil; }
++- (id)parentTexture { return _parent; }
++- (NSUInteger)parentRelativeLevel { return _parentLevel; }
++- (NSUInteger)parentRelativeSlice { return _parentSlice; }
++- (id)buffer { return _linSrc; }
++- (NSUInteger)bufferOffset { return _linOff; }
++- (NSUInteger)bufferBytesPerRow { return _linBpr; }
++- (id)newTextureViewWithPixelFormat:(NSUInteger)pixelFormat textureType:(NSUInteger)textureType
++                             levels:(NSRange)levelRange slices:(NSRange)sliceRange
++                            swizzle:(MTLTextureSwizzleChannels)sw
++{
++   if (!_tex) return nil;
++   unsigned pf = (unsigned)pixelFormat;
++   if (pf == 500 || pf == 502 || pf == 503 || pf == 542) pf = 70;
++   static const unsigned char map[6] = { 4, 5, 0, 1, 2, 3 };
++   unsigned char s4[4] = {
++      sw.red < 6 ? map[sw.red] : 0, sw.green < 6 ? map[sw.green] : 1,
++      sw.blue < 6 ? map[sw.blue] : 2, sw.alpha < 6 ? map[sw.alpha] : 3
++   };
++   BOOL customSwz = (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen ||
++                     sw.blue != MTLTextureSwizzleBlue || sw.alpha != MTLTextureSwizzleAlpha);
++   char why[256] = { 0 };
++   bg_lock();
++   struct rwa_texture *vt = rwa_texture_view(_tex, pf, (unsigned)textureType,
++                                             (unsigned)levelRange.location, (unsigned)levelRange.length,
++                                             (unsigned)sliceRange.location, (unsigned)sliceRange.length,
++                                             customSwz ? s4 : NULL, why, sizeof(why));
++   bg_unlock();
++   if (!vt) {
++      bg_ycc_diag_log("texView FAIL fmt=%u type=%u lv=%lu+%lu sl=%lu+%lu: %s",
++                      pf, (unsigned)textureType, (unsigned long)levelRange.location, (unsigned long)levelRange.length,
++                      (unsigned long)sliceRange.location, (unsigned long)sliceRange.length, why);
++      return nil;
++   }
++   BGMTLTexture *v = [[BGMTLTexture alloc] init];
++   if (!v) { bg_lock(); rwa_texture_destroy(vt); bg_unlock(); return nil; }
++   v->_owner = _owner;
++   v->_tex = vt;
++   v->_shape = _shape;
++   v->_shape.pixel_format = pf;
++   if (textureType != (NSUInteger)-1) v->_shape.type = (unsigned)textureType;
++   v->_shape.width = _shape.width >> levelRange.location; if (!v->_shape.width) v->_shape.width = 1;
++   v->_shape.height = _shape.height >> levelRange.location; if (!v->_shape.height) v->_shape.height = 1;
++   v->_shape.depth = _shape.depth >> levelRange.location; if (!v->_shape.depth) v->_shape.depth = 1;
++   v->_shape.mip_levels = levelRange.length ? (unsigned)levelRange.length : 1;
++   v->_shape.array_length = sliceRange.length ? (unsigned)sliceRange.length : 1;
++   v->_parent = [self retain];
++   v->_parentLevel = levelRange.location;
++   v->_parentSlice = sliceRange.location;
++   return v;
++}
++- (id)newTextureViewWithPixelFormat:(NSUInteger)pixelFormat textureType:(NSUInteger)textureType
++                             levels:(NSRange)levelRange slices:(NSRange)sliceRange
++{
++   MTLTextureSwizzleChannels idSwz = { MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
++                                       MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha };
++   return [self newTextureViewWithPixelFormat:pixelFormat textureType:textureType
++                                       levels:levelRange slices:sliceRange swizzle:idSwz];
++}
++- (id)newTextureViewWithPixelFormat:(NSUInteger)pixelFormat
++{
++   return [self newTextureViewWithPixelFormat:pixelFormat textureType:_shape.type
++                                       levels:NSMakeRange(0, _shape.mip_levels ? _shape.mip_levels : 1)
++                                       slices:NSMakeRange(0, _shape.array_length ? _shape.array_length : 1)];
++}
+ - (NSUInteger)storageMode { return 0; }
+ - (NSUInteger)cpuCacheMode { return 0; }
+ - (NSUInteger)resourceOptions { return 0; }
+@@ -1732,9 +3115,20 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     unsigned o[3] = { (unsigned)r.origin.x, (unsigned)r.origin.y, (unsigned)r.origin.z };
     unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
     char why[256] = { 0 };
@@ -3282,7 +3884,7 @@ index b3a614e..6daa7c2 100644
  }
  - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
  {
-@@ -1748,6 +3074,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1748,6 +3142,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
     char why[256] = { 0 };
     bg_lock();
@@ -3290,7 +3892,7 @@ index b3a614e..6daa7c2 100644
     if (rwa_texture_read(_tex, (unsigned)level, (unsigned)slice, o, sz, bytes, bpr, why, sizeof(why)) != 0) BG_LOG("getBytes: %s\n", why);
     bg_unlock();
  }
-@@ -1771,6 +3098,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1771,6 +3166,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -3299,7 +3901,7 @@ index b3a614e..6daa7c2 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1838,6 +3167,21 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1838,6 +3235,21 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        MTLRenderPassColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
        if (!a || ![a texture]) continue;
        _color[i] = [[a texture] retain];
@@ -3321,7 +3923,7 @@ index b3a614e..6daa7c2 100644
        _ncolor = i + 1;
        if ([a loadAction] == MTLLoadActionClear) {
           MTLClearColor c = [a clearColor];
-@@ -1855,11 +3199,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1855,11 +3267,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
     if (da && [da texture]) {
        _depth = [[da texture] retain];
@@ -3340,7 +3942,7 @@ index b3a614e..6daa7c2 100644
        if ([sa loadAction] == MTLLoadActionClear) { _clear_stencil_v = (unsigned)[sa clearStencil]; _clear_stencil_pending = YES; }
     }
     // The pass's clears happen HERE, at the start of the pass, as one piece of work of their own -- not inside the first draw. A pass that
-@@ -1868,7 +3218,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1868,7 +3286,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BGWork *w = [[[BGWork alloc] init] autorelease];
        w->kind = BG_WORK_CLEAR;
        w->color_count = _ncolor;
@@ -3354,7 +3956,7 @@ index b3a614e..6daa7c2 100644
        w->clear_mask = _clear_mask;
        memcpy(w->clear_vals, _clear_vals, sizeof(_clear_vals));
        w->depth = [_depth retain];
-@@ -1880,7 +3235,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1880,7 +3303,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     }
     return self;
  }
@@ -3363,7 +3965,7 @@ index b3a614e..6daa7c2 100644
  - (id)device { return [_cb device]; }
  - (void)setRenderPipelineState:(id)s { _pipeline = s; BG_TRACE("setPipeline %s\n", ((BGMTLRenderPipeline *)s)->_names); }
  - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i
-@@ -1897,21 +3252,48 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,21 +3320,48 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -3412,7 +4014,7 @@ index b3a614e..6daa7c2 100644
  - (void)setDepthStencilState:(id)state { BG_TRACE("setDepthStencilState %p\n", state); [_depth_state release]; _depth_state = [state retain]; }
  - (void)setStencilReferenceValue:(uint32_t)v { BG_TRACE("setStencilReference %u\n", v); _stencil_ref[0] = _stencil_ref[1] = v; }
  - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { _stencil_ref[0] = f; _stencil_ref[1] = b; }
-@@ -1951,8 +3333,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +3401,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
@@ -3565,7 +4167,7 @@ index b3a614e..6daa7c2 100644
     w->render = [_pipeline retain];
     w->vcount = _vhigh > _fhigh ? _vhigh : _fhigh;
     w->count = _fhigh;
-@@ -1973,13 +3499,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1973,13 +3567,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BG_LOG("draw: texture slot %u was not bound; a zero texture stands in\n", idx);
     }
     w->color_count = _ncolor;
@@ -3586,7 +4188,7 @@ index b3a614e..6daa7c2 100644
     w->primitive = prim; w->vstart = start; w->vcount_verts = count; w->instances = inst; w->base_instance = bi;
     w->index_buffer = [ib retain]; w->index_type = it; w->index_offset = io; w->base_vertex = bv;
     [_cb bgRecord:w];
-@@ -1988,12 +3520,36 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1988,12 +3588,36 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  { [self bgRecordDraw:p start:s count:c instances:1 indexBuffer:nil indexType:0 indexOffset:0 baseVertex:0 baseInstance:0]; }
  - (void)drawPrimitives:(NSUInteger)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)c instanceCount:(NSUInteger)n
  { [self bgRecordDraw:p start:s count:c instances:n indexBuffer:nil indexType:0 indexOffset:0 baseVertex:0 baseInstance:0]; }
