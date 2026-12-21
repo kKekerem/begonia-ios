@@ -173,7 +173,7 @@ cat > "$B/Info.plist" <<'EOP'
   <key>NSPrincipalClass</key><string>CHLDevice</string>
 </dict></plist>
 EOP
-printf "backboardd\nWidgetRenderer_Default\n" > "$B/chlorophyll.deny"   # 22 Nov: SpringBoard gets a Metal device too; 968d: WidgetRenderer_Default (RenderBox) uses native CPU renderer so 2x2 widgets never render black
+printf "backboardd\n" > "$B/chlorophyll.deny"   # 22 Nov: SpringBoard gets a Metal device too; 968e: UBO0 pushable fix restores WidgetRenderer_Default + MercuryPoster + VTMTSComputeFunction
 
 # 4b. Build tiny pure-ObjC libbgstui.dylib (/usr/lib/libbgstui.dylib — rdar:45025538 fix for .app/ executables)
 $CC -O2 -Wall -Wextra -Werror -dynamiclib -install_name "/usr/lib/libbgstui.dylib" \

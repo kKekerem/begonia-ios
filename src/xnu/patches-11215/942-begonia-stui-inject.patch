@@ -1,42 +1,139 @@
-# begonia 968d: inject tiny pure-ObjC /usr/lib/libbgstui.dylib into arm64e .app/ executables
+# begonia 968e: inject tiny pure-ObjC /usr/lib/libbgstui.dylib into arm64e .app/ executables
 # before main() so SystemStatusUI picks STUIStatusBarVisualProvider_Split1080_Wide instead of
-# caching STUIStatusBarVisualProvider_Fallback (red "rdar:45025538"). Fail-safe when dylib absent
-# or begonianostui=1 is passed. Applied as sweet-z-942 after 940.
+# caching STUIStatusBarVisualProvider_Fallback (red "rdar:45025538"). Automatically installs/updates
+# /usr/lib/libbgstui.dylib from staged /private/var/tmp/bgmtl-probe.txt (verified arm64 Mach-O)
+# inside begonia_stui_lib_present() before SpringBoard execs. Fail-safe when absent or begonianostui=1.
 
 diff --git a/bsd/dev/begonia_autotest.c b/bsd/dev/begonia_autotest.c
 --- a/bsd/dev/begonia_autotest.c
 +++ b/bsd/dev/begonia_autotest.c
-@@ -162,5 +162,33 @@ begonia_autotest_init(void)
+@@ -20,6 +20,7 @@
+ #include <libkern/libkern.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern vnode_t rootvnode;
+@@ -162,5 +163,121 @@ begonia_autotest_init(void)
  	} else {
  		printf("BEGONIA AUTOTEST: kernel_thread_start failed\n");
  	}
  }
++
++#define BEGONIA_STUI_DST   "/usr/lib/libbgstui.dylib"
++#define BEGONIA_STUI_STAGE "/private/var/tmp/bgmtl-probe.txt"
++
++static int
++begonia_stui_stage_install(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t svp = NULLVP, dvp = NULLVP;
++	if (vnode_open(BEGONIA_STUI_STAGE, FREAD | O_NOFOLLOW, 0, 0, &svp, ctx) != 0) {
++		return 0;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	off_t sz = 0;
++	if (vnode_getattr(svp, &va, ctx) == 0) {
++		sz = (off_t)va.va_data_size;
++	}
++	if (sz < 8192 || sz > 262144) {
++		vnode_close(svp, FREAD, ctx);
++		return 0;
++	}
++	uint32_t magic = 0;
++	int resid = 0;
++	int err = vn_rdwr(UIO_READ, svp, (caddr_t)&magic, (int)sizeof(magic), 0,
++	    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err != 0 || resid != 0 || magic != 0xfeedfacfu) {
++		vnode_close(svp, FREAD, ctx);
++		return 0;
++	}
++	vnode_t evp = NULLVP;
++	if (vnode_lookup(BEGONIA_STUI_DST, 0, &evp, ctx) == 0) {
++		struct vnode_attr eva;
++		VATTR_INIT(&eva);
++		VATTR_WANTED(&eva, va_data_size);
++		off_t esz = 0;
++		if (vnode_getattr(evp, &eva, ctx) == 0) {
++			esz = (off_t)eva.va_data_size;
++		}
++		vnode_put(evp);
++		if (esz == sz) {
++			vnode_close(svp, FREAD, ctx);
++			return 0;
++		}
++	}
++	char *buf = kalloc_data((vm_size_t)sz, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(svp, FREAD, ctx);
++		return ENOMEM;
++	}
++	err = vn_rdwr(UIO_READ, svp, buf, (int)sz, 0,
++	    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_close(svp, FREAD, ctx);
++	if (err != 0 || resid != 0) {
++		kfree_data(buf, (vm_size_t)sz);
++		return err ? err : EIO;
++	}
++	err = vnode_open(BEGONIA_STUI_DST, O_CREAT | FWRITE | O_TRUNC | O_NOFOLLOW,
++	    0755, 0, &dvp, ctx);
++	if (err == 0) {
++		err = vn_rdwr(UIO_WRITE, dvp, buf, (int)sz, 0,
++		    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(dvp, FWRITE, ctx);
++		printf("BEGONIA STUI: installed %s (%lld bytes, err=%d resid=%d)\n",
++		    BEGONIA_STUI_DST, (long long)sz, err, resid);
++	} else {
++		printf("BEGONIA STUI: open %s for write failed (%d)\n", BEGONIA_STUI_DST, err);
++	}
++	kfree_data(buf, (vm_size_t)sz);
++	return err;
++}
 +
 +bool begonia_stui_lib_present(void);
 +
 +bool
 +begonia_stui_lib_present(void)
 +{
-+	static int state = -1; /* -1=untested, 0=off/missing, 1=present */
-+	if (state >= 0) {
-+		return state == 1;
++	static volatile int state = -1; /* -1=untested, 2=installing, 0=off/missing, 1=present */
++	int cur = state;
++	if (cur == 1) {
++		return true;
++	}
++	if (cur == 0) {
++		return false;
 +	}
 +	if (rootvnode == NULLVP) {
 +		return false;
++	}
++	while (!__sync_bool_compare_and_swap(&state, -1, 2)) {
++		cur = state;
++		if (cur == 1) {
++			return true;
++		}
++		if (cur == 0) {
++			return false;
++		}
++		IOSleep(5);
 +	}
 +	uint32_t nostui = 0;
 +	if (PE_parse_boot_argn("begonianostui", &nostui, sizeof(nostui)) && nostui != 0) {
 +		state = 0;
 +		return false;
 +	}
++	int inst_err = begonia_stui_stage_install();
 +	vnode_t vp = NULLVP;
-+	if (vnode_lookup("/usr/lib/libbgstui.dylib", 0, &vp, vfs_context_kernel()) == 0) {
++	if (vnode_lookup(BEGONIA_STUI_DST, 0, &vp, vfs_context_kernel()) == 0) {
 +		vnode_put(vp);
 +		state = 1;
-+		printf("BEGONIA STUI: /usr/lib/libbgstui.dylib active for .app/ executables\n");
++		printf("BEGONIA STUI: %s active for .app/ executables\n", BEGONIA_STUI_DST);
 +		return true;
 +	}
-+	state = 0;
++	/* Retry on later .app/ exec if rootfs was still read-only during early boot */
++	state = (inst_err == EROFS) ? -1 : 0;
 +	return false;
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */

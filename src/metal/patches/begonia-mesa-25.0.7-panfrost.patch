@@ -130,7 +130,32 @@ diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/
 index 2ef5af4..5847d1b 100644
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -2882,6 +2882,25 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+@@ -1499,12 +1499,20 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+       const void *mapped_ubo;
+       if (src.ubo == sysval_ubo) {
+          mapped_ubo = sysvals;
+       } else {
+          struct pipe_constant_buffer *cb = &buf->cb[src.ubo];
+-         assert(!cb->buffer && cb->user_buffer &&
+-                "only user buffers use this path");
+-
+-         mapped_ubo = cb->user_buffer + cb->buffer_offset;
++         if (cb->user_buffer) {
++            mapped_ubo = (const uint8_t *)cb->user_buffer + cb->buffer_offset;
++         } else if (cb->buffer) {
++            struct panfrost_resource *rsrc = pan_resource(cb->buffer);
++            if (rsrc->bo && !rsrc->bo->ptr.cpu)
++               panfrost_bo_mmap(rsrc->bo);
++            mapped_ubo = (rsrc->bo && rsrc->bo->ptr.cpu)
++               ? (const uint8_t *)rsrc->bo->ptr.cpu + cb->buffer_offset
++               : NULL;
++         } else {
++            mapped_ubo = NULL;
++         }
+       }
+ 
+       if (!mapped_ubo)
+@@ -2882,6 +2891,25 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
     if (dirty & PAN_DIRTY_BLEND)
        panfrost_set_batch_masks_blend(batch);
  
@@ -256,6 +281,25 @@ index 52600b9..3e3589a 100644
     /* Sometimes an import can fail e.g. on an invalid buffer fd, out of
      * memory space to mmap it etc.
      */
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -200,8 +200,13 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+     * present). Both of these are mapped on the CPU, but other UBOs are not.
+     * When we switch to pushing UBOs with a compute kernel (or CSF instructions)
+     * we can relax this. */
+-   assert(s->info.first_ubo_is_default_ubo);
+-   inputs.pushable_ubos = BITFIELD_BIT(0);
++   /* Begonia 968e: Metal/AIR shaders leave first_ubo_is_default_ubo=false and bind
++    * aligned UBO 0 as a pipe_resource (cb->buffer != NULL, cb->user_buffer == NULL).
++    * Pushing UBO 0 then hit mapped_ubo==NULL in panfrost_emit_const_buf() and returned 0
++    * for uniform_buffers (black MercuryPoster/widgets and VTMTSComputeFunction fault at 0x8). */
++   inputs.pushable_ubos = 0;
++   if (s->info.first_ubo_is_default_ubo)
++      inputs.pushable_ubos = BITFIELD_BIT(0);
+ 
+    if (out->sysvals.sysval_count != 0) {
+       unsigned sysval_ubo = s->info.num_ubos - 1;
 diff --git a/src/gallium/frontends/osmesa/osmesa.c b/src/gallium/frontends/osmesa/osmesa.c
 index 6d61677..dd676b3 100644
 --- a/src/gallium/frontends/osmesa/osmesa.c
