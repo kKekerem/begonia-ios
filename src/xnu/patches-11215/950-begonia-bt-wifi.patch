@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,2355 @@
+@@ -0,0 +1,2356 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -900,17 +900,18 @@ new file mode 100644
 +			cs.bt_evt_len = n;
 +			cs.bt_evt_ready = true;
 +		} else if (cs.bt_up) {
-+			/* Begonia 968h: MT6785 replies Event 0x0F (Command Status, status=0x01 Unknown HCI Command)
-+			 * to Apple/Broadcom vendor commands (OGF 0x3F: 0xfce9, 0xfce2, 0xfd47, 0xfd48), whereas
-+			 * sweet_bt compat only rewrites Event 0x0E (Command Complete). Convert unknown OGF 0x3F
-+			 * Command Status into Command Complete (status=0x00) so bluetoothd completes init cleanly! */
++			/* Begonia 968i: MT6785 replies Event 0x0F (Command Status, status=0x01 Unknown HCI Command)
++			 * to Apple/Broadcom vendor commands (0xfce9, 0xfce2, 0xfd47, 0xfd48), whereas
++			 * beryllium_bt_hci.c bt_hci_compat() expects Event 0x0E (Command Complete, status=0x01)
++			 * so it can synthesize status=0x00 WITH the command sub-opcode p0 + 15 zero pad bytes
++			 * (BT_COMPAT_PAD=16; empty 4-byte CC tripped bcm_vsc.c:827 SIGABRT on 0xfd48!). */
 +			if (len == 7u && buf[0] == 0x04u && buf[1] == 0x0Fu && buf[2] == 0x04u &&
-+			    buf[3] == 0x01u && (buf[6] & 0xFCu) == 0xFCu) {
-+				uint8_t cc[7] = { 0x04u, 0x0Eu, 0x04u, 0x01u, buf[5], buf[6], 0x00u };
++			    buf[3] == 0x01u) {
++				uint8_t cc[7] = { 0x04u, 0x0Eu, 0x04u, 0x01u, buf[5], buf[6], 0x01u };
 +				static unsigned vsc_compat_cnt;
 +				if (vsc_compat_cnt < 16u) {
 +					vsc_compat_cnt++;
-+					printf("BEGONIA BT: compat VSC %#06x CS(0x01) -> CC(0x00) (#%u)\n",
++					printf("BEGONIA BT: compat %#06x CS(0x01) -> CC(0x01) (#%u)\n",
 +					    (unsigned)(buf[5] | ((uint16_t)buf[6] << 8)), vsc_compat_cnt);
 +				}
 +				bt_hci_rx_packet(cc, (unsigned)sizeof(cc));
@@ -2573,7 +2574,7 @@ diff --git a/bsd/dev/sweet_80211.c b/bsd/dev/sweet_80211.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_80211.c
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,595 @@
 +/*
 + * Begonia / SWEET: Wi-Fi BSD/IOKit interface for iOS 18 wifid (boot-arg sweet80211=N).
 + *
@@ -2992,8 +2993,23 @@ new file mode 100644
 +	}
 +	case IOC_DISASSOCIATE:
 +		return 0;
-+	case IOC_ASSOCIATE:
++	case IOC_ASSOCIATE: {
++		uint8_t raw[64];
++		bzero(raw, sizeof(raw));
++		uint32_t cp = MIN(req->len, (uint32_t)sizeof(raw));
++		if (req->data != 0 && cp > 0 && copyin((user_addr_t)req->data, raw, cp) == 0) {
++			printf("SWEET 80211: IOC_ASSOCIATE len=%u val=%d hdr="
++			    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
++			    req->len, req->val,
++			    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
++			    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
++			printf("SWEET 80211: IOC_ASSOCIATE +16..47="
++			    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
++			    raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
++			    raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]);
++		}
 +		return ENXIO;
++	}
 +	default:
 +		return 0;
 +	}

@@ -58,6 +58,23 @@ HIDDEN void sweet_sobj_mark_pending(uint32_t h, uint64_t seq)
 	pthread_mutex_unlock(&g_sobj_lock);
 }
 
+/*
+ * Begonia 968i: every SOBJ_PEND syncobj in this process was submitted to this process's own
+ * strict-FIFO SweetMali kernel queue (mali_q_worker finishes job K on hardware before starting
+ * job K+1 in the same queue). So submit_panfrost() does NOT need to synchronously block CPU
+ * encoding on SOBJ_PEND in_syncs -- only SOBJ_UNSIG (not yet submitted) requires a CPU wait.
+ * Explicit drmSyncobjWait() calls (fences/finish/completion) still wait on SOBJ_PEND as before.
+ */
+HIDDEN int sweet_sobj_needs_submit_wait(uint32_t h)
+{
+	int need = 1;
+	pthread_mutex_lock(&g_sobj_lock);
+	if (sobj_valid(h) && (g_sobj[h].state == SOBJ_SIG || g_sobj[h].state == SOBJ_PEND))
+		need = 0;
+	pthread_mutex_unlock(&g_sobj_lock);
+	return need;
+}
+
 EXPORT int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 {
 	(void)fd;

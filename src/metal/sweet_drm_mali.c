@@ -96,6 +96,7 @@ static int hold_release(int fd, uint32_t h)
 
 EXPORT int drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t *first);
 HIDDEN void sweet_sobj_mark_pending(uint32_t h, uint64_t seq);
+HIDDEN int sweet_sobj_needs_submit_wait(uint32_t h);
 
 HIDDEN void sweet_drm_record_wait_err(const char *msg)
 {
@@ -266,8 +267,13 @@ static int submit_panfrost(struct sweet_mali_submit *req)
 {
 	if (req->in_sync_count && req->in_syncs) {
 		const uint32_t *ins = (const uint32_t *)(uintptr_t)req->in_syncs;
-		int r = drmSyncobjWait(-1, (uint32_t *)ins, req->in_sync_count, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-		if (r < 0) return r;
+		for (uint32_t i = 0; i < req->in_sync_count; i++) {
+			if (!sweet_sobj_needs_submit_wait(ins[i]))
+				continue;
+			uint32_t h = ins[i];
+			int r = drmSyncobjWait(-1, &h, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+			if (r < 0) return r;
+		}
 	}
 	struct sweet_mali_submit k = *req;
 	int r = sweet_call(SWEET_MALI_SEL_SUBMIT, &k, sizeof(k));
