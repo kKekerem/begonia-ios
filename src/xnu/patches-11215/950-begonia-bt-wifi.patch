@@ -17,7 +17,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 diff --git a/bsd/dev/begonia_keys.c b/bsd/dev/begonia_keys.c
 --- a/bsd/dev/begonia_keys.c
 +++ b/bsd/dev/begonia_keys.c
-@@ -199,7 +199,9 @@
+@@ -242,7 +242,9 @@
  void begonia_plog_start(void);
  void begonia_reboot_init(void);
  void begonia_autotest_init(void);
@@ -27,7 +27,7 @@ diff --git a/bsd/dev/begonia_keys.c b/bsd/dev/begonia_keys.c
  
  void
  begonia_platform_hw_init(void)
-@@ -214,6 +216,8 @@
+@@ -257,6 +259,8 @@
  	begonia_touch_init();
  	begonia_mali_init();
  	begonia_autotest_init();
@@ -103,7 +103,7 @@ diff --git a/iokit/Kernel/arm/SweetNetwork.cpp b/iokit/Kernel/arm/SweetNetwork.c
  
  	SweetNetworkBus *bus = OSTypeAlloc(SweetNetworkBus);
  	if (bus == NULL || !bus->init()) {
-@@ -257,4 +274,70 @@
+@@ -257,4 +275,70 @@
  	    stack_published ? "up" : "missing");
  	return intf_ok ? 1 : 0;
  }
@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,2250 @@
+@@ -0,0 +1,2279 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -363,16 +363,21 @@ new file mode 100644
 +#define CONN_COCLOCK_ACK        0x0204u         /* mask 0xFFFF00FE, val 0x600 */
 +#define CONN_TOPPOSE_RESTORE    0x0600u         /* mask 0xFF7FFFFF, val 1<<23 */
 +
-+/* MT6359 PMIC registers */
++/* MT6359 PMIC registers (verified against live begonia Android PMIC dump + mainline mt6359/registers.h) */
 +#define MT6359_DCXO_CW00_SET    0x078Au
 +#define MT6359_DCXO_CW00_CLR    0x078Cu
-+#define MT6359_LDO_VCN33_1_CON0 0x1BE2u
-+#define MT6359_LDO_VCN33_1_MSW  0x1BF4u
-+#define MT6359_LDO_VCN33_2_CON0 0x1C08u
-+#define MT6359_LDO_VCN33_2_OPEN 0x1C0Eu
-+#define MT6359_LDO_VCN18_CON0   0x1C2Eu
-+#define MT6359_LDO_VCN18_OPEN   0x1C34u
-+#define MT6359_LDO_VCN18_OPCFG  0x1C3Au
++#define MT6359_LDO_VCN33_1_CON0 0x1BD8u         /* bit 0 = EN_0 (BT), bit 1 = LP */
++#define MT6359_LDO_VCN33_1_MON  0x1BDAu         /* live status (0x3 = ON) */
++#define MT6359_LDO_VCN33_1_OPEN 0x1BDCu         /* bit 15 = SW_OP_EN */
++#define MT6359_LDO_VCN33_1_MSW  0x1BE8u         /* bit 15 = EN_1 (Wi-Fi) */
++#define MT6359_LDO_VCN33_2_CON0 0x1C08u         /* bit 0 = EN_0, bit 1 = LP */
++#define MT6359_LDO_VCN33_2_MON  0x1C0Au         /* live status (0x3 = ON) */
++#define MT6359_LDO_VCN33_2_OPEN 0x1C0Cu         /* bit 15 = SW_OP_EN, bit 0 = HW0_OP_EN */
++#define MT6359_LDO_VCN33_2_MSW  0x1C18u         /* bit 15 = EN_1 */
++#define MT6359_LDO_VCN18_CON0   0x1C2Au         /* bit 0 = EN, bit 1 = LP */
++#define MT6359_LDO_VCN18_MON    0x1C2Cu         /* live status (0x3 = ON) */
++#define MT6359_LDO_VCN18_OPEN   0x1C2Eu         /* bit 15 = SW_OP_EN, bit 0 = HW0_OP_EN */
++#define MT6359_LDO_VCN18_OPCFG  0x1C34u         /* bit 0 = HW0_OP_CFG */
 +#define MT6359_VCN33_1_ANA_CON0 0x1F98u         /* VOSEL [11:8]: 0xD = 3.3V */
 +#define MT6359_VCN33_2_ANA_CON0 0x1F9Cu         /* VOSEL [11:8]: 0x9 = 2.8V, 0xD = 3.3V */
 +
@@ -897,7 +902,7 @@ new file mode 100644
 +		} else if (cs.bt_up) {
 +			bt_hci_rx_packet(buf, len);
 +		}
-+	} else if (type == 4u || type == 5u) {
++	} else if (type == 5u || type == 6u) {
 +		char msg[97];
 +		uint16_t n = MIN(len, (uint16_t)96u);
 +		for (uint16_t i = 0; i < n; i++) {
@@ -985,6 +990,11 @@ new file mode 100644
 +		cs.rx_crc[1] = b;
 +		cs.rx_state = RX_SYNC;
 +		if (cs.stp_fullset) {
++			/* STP task 5 (assert/trace) and 6 (FW runtime log) use 0x0000 trailer and independent seq */
++			if (cs.rx_type == 5u || cs.rx_type == 6u) {
++				stp_dispatch_rx(cs.rx_type, cs.rx_buf, cs.rx_len);
++				break;
++			}
 +			uint16_t rx_crc = (uint16_t)(cs.rx_crc[0] | ((uint16_t)cs.rx_crc[1] << 8));
 +			uint16_t calc = stp_crc16(cs.rx_buf, cs.rx_len);
 +			if (rx_crc != calc) {
@@ -1231,14 +1241,16 @@ new file mode 100644
 +	printf("BEGONIA BT: EMI_MAP=%#x PERI_MAP=%#x\n",
 +	    rd32(cs.infra, INFRA_EMI_MAPPING), rd32(cs.infra, INFRA_EMI_PERI_MAP));
 +
-+	/* 4. MT6359 PMIC rails: VCN18 (1.8V), VCN33_1 (3.3V), VCN33_2 (2.8V for efuse) */
-+	pmic_rmw(MT6359_LDO_VCN18_OPEN, 0u, (1u << 0) | (1u << 1));
-+	pmic_rmw(MT6359_LDO_VCN18_OPCFG, 0u, (1u << 1));
-+	pmic_rmw(MT6359_LDO_VCN18_CON0, (1u << 1), (1u << 0));     /* EN=1, LP=0 */
++	/* 4. MT6359 PMIC rails: VCN18 (1.8V), VCN33_1 (3.3V), VCN33_2 (2.8V for efuse).
++	 * Exact MT6359 register offsets & SW_OP_EN (bit 15) verified against live begonia Android dump! */
++	pmic_rmw(MT6359_LDO_VCN18_OPEN, 0u, (1u << 15) | (1u << 0)); /* SW_OP_EN=1, HW0_OP_EN=1 */
++	pmic_rmw(MT6359_LDO_VCN18_OPCFG, 0u, (1u << 0));             /* HW0_OP_CFG=1 */
++	pmic_rmw(MT6359_LDO_VCN18_CON0, (1u << 1), (1u << 0));       /* EN=1, LP=0 */
 +
 +	pmic_rmw(MT6359_VCN33_1_ANA_CON0, (0xfu << 8), (0xdu << 8)); /* 3.3V */
-+	pmic_rmw(MT6359_LDO_VCN33_1_CON0, 0u, (1u << 0));            /* EN_0=1 */
-+	pmic_rmw(MT6359_LDO_VCN33_1_MSW, 0u, (1u << 15));            /* EN_1=1 */
++	pmic_rmw(MT6359_LDO_VCN33_1_OPEN, 0u, (1u << 15));           /* SW_OP_EN=1 */
++	pmic_rmw(MT6359_LDO_VCN33_1_CON0, (1u << 1), (1u << 0));     /* EN_0 (BT)=1, LP=0 */
++	pmic_rmw(MT6359_LDO_VCN33_1_MSW, 0u, (1u << 15));            /* EN_1 (Wi-Fi)=1 */
 +
 +	/* 5. A-Die interface pinmux + 2mA driving */
 +	rmw32(cs.gpio, GPIO_CONSYS_PINMUX1, 0xFFFF0000u, 0x11110000u);
@@ -1253,9 +1265,17 @@ new file mode 100644
 +
 +	/* 7. VCN33_2 = 2.8V for efuse read during calibration */
 +	pmic_rmw(MT6359_VCN33_2_ANA_CON0, (0xfu << 8), (0x9u << 8)); /* 2.8V */
-+	pmic_rmw(MT6359_LDO_VCN33_2_OPEN, 0u, (1u << 0) | (1u << 1));
++	pmic_rmw(MT6359_LDO_VCN33_2_OPEN, 0u, (1u << 15) | (1u << 0)); /* SW_OP_EN=1, HW0_OP_EN=1 */
 +	pmic_rmw(MT6359_LDO_VCN33_2_CON0, (1u << 1), (1u << 0));     /* EN_0=1, LP=0 */
-+	delay(200);
++	pmic_rmw(MT6359_LDO_VCN33_2_MSW, 0u, (1u << 15));            /* EN_1=1 */
++	delay(300);
++	{
++		uint32_t m18 = 0, m33_1 = 0, m33_2 = 0;
++		(void)begonia_pmic_read(MT6359_LDO_VCN18_MON, &m18);
++		(void)begonia_pmic_read(MT6359_LDO_VCN33_1_MON, &m33_1);
++		(void)begonia_pmic_read(MT6359_LDO_VCN33_2_MON, &m33_2);
++		printf("BEGONIA BT: PMIC MON vcn18=%#x vcn33_1=%#x vcn33_2=%#x\n", m18, m33_1, m33_2);
++	}
 +
 +	/* 8. Assert CONNSYS CPU SW reset */
 +	wr32(cs.rgu, RGU_CPU_SW_RST,
@@ -1314,12 +1334,12 @@ new file mode 100644
 +	}
 +
 +	/* 11. Preload RAM firmwares into CONNSYS EMI (MCU, BT, Wi-Fi).
-+	 * Prefer matching 2a_1 set (HW=0x8a00 FW=0x8a00) with 1a_1 fallback. */
++	 * Begonia Android loads soc1_0_ram_mcu_2a_1, soc1_0_ram_bt_1a_1, soc1_0_ram_wifi_2a_1. */
 +	if (!consys_load_emi_fw("soc1_0_ram_mcu_2a_1_hdr.bin", 0x000000u, CONSYS_EMI_MCU_BTIME)) {
 +		return false;
 +	}
-+	if (!consys_load_emi_fw("soc1_0_ram_bt_2a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME) &&
-+	    !consys_load_emi_fw("soc1_0_ram_bt_1a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME)) {
++	if (!consys_load_emi_fw("soc1_0_ram_bt_1a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME) &&
++	    !consys_load_emi_fw("soc1_0_ram_bt_2a_1_hdr.bin", 0x080000u, CONSYS_EMI_BT_BTIME)) {
 +		return false;
 +	}
 +	/* Wi-Fi RAM image is optional for BT-only bring-up */
@@ -1530,6 +1550,14 @@ new file mode 100644
 +	    ok_tssi ? "OK" : "FAIL", elen, (ok_tssi && elen >= 5) ? evt[4] : 0xffu,
 +	    cs.stp_rx_pkts, cs.stp_crc_errs, cs.rx_overruns);
 +
++	/* Begonia WMT_SOC.cfg: wifi_ant_swap_mode=1, main_polarity=0, ant_sel=0 -> 7-byte ANT_SWAP cmd */
++	static const uint8_t ant_swap[] = { 0x01, 0x14, 0x03, 0x00, 0x06, 0x02, 0x00 };
++	elen = sizeof(evt);
++	bool ok_ant = wmt_cmd("ANT_SWAP", ant_swap, sizeof(ant_swap), evt, &elen, 1500);
++	printf("BEGONIA BT: ANT_SWAP %s (elen=%zu st=%#x rx=%u crc=%u ovr=%u)\n",
++	    ok_ant ? "OK" : "FAIL", elen, (ok_ant && elen >= 5) ? evt[4] : 0xffu,
++	    cs.stp_rx_pkts, cs.stp_crc_errs, cs.rx_overruns);
++
 +	/* 6. RF calibration (10s timeout matching MTK WMT_LIB_RX_TIMEOUT) */
 +	static const uint8_t rf_cal[] = { 0x01, 0x14, 0x01, 0x00, 0x01 };
 +	elen = sizeof(evt);
@@ -1539,8 +1567,9 @@ new file mode 100644
 +	    cs.stp_rx_pkts, cs.stp_crc_errs, cs.rx_overruns);
 +
 +	/* Turn off VCN33_2 (2.8V efuse rail) after calibration */
-+	pmic_rmw(MT6359_LDO_VCN33_2_OPEN, (1u << 1), 0u);
++	pmic_rmw(MT6359_LDO_VCN33_2_OPEN, (1u << 0), 0u);
 +	pmic_rmw(MT6359_LDO_VCN33_2_CON0, (1u << 0), 0u);
++	pmic_rmw(MT6359_LDO_VCN33_2_MSW, (1u << 15), 0u);
 +
 +	/* 7. Power on Bluetooth subsystem when enabled: WMT_FUNC_CTRL(BT=0, ON=1) */
 +	cs.bt_func_on = false;
