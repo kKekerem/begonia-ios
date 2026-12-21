@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,2140 @@
+@@ -0,0 +1,2188 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -481,6 +481,9 @@ new file mode 100644
 +	uint32_t    stp_crc_errs;
 +	uint32_t    bt_tx_pkts;
 +	uint32_t    bt_rx_pkts;
++	uint32_t    rx_raw_cnt;
++	uint8_t     rx_raw_tail[32];
++	bool        wifi_func_on;
 +
 +	/* Wi-Fi scan cache (populated once CONNAC scan events arrive) */
 +	unsigned    nbss;
@@ -506,6 +509,7 @@ new file mode 100644
 +{
 +	__asm__ volatile("dmb oshst" ::: "memory");
 +	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
 +}
 +
 +static inline void
@@ -513,6 +517,7 @@ new file mode 100644
 +{
 +	__asm__ volatile("dmb oshst" ::: "memory");
 +	*(volatile uint8_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
 +}
 +
 +static inline void
@@ -756,17 +761,18 @@ new file mode 100644
 +	if (cs.last_tx_ns == 0 || (now - cs.last_tx_ns) > 500000000ull) {
 +		btif_raise_wake();
 +	}
++	bool bulk = (len > 32u);
 +	size_t off = 0;
 +	while (off < len) {
 +		uint32_t avail = 0;
-+		for (unsigned spin = 0; spin < 40000u; spin++) {
++		for (unsigned spin = 0; spin < 80000u; spin++) {
 +			uint32_t lsr = rd32(cs.btif, BTIF_LSR);
-+			if (lsr & (1u << 6)) {          /* TEMT: full 16B TX FIFO empty */
-+				avail = 16u;
++			if (lsr & (1u << 6)) {          /* TEMT: full 16B TX FIFO completely empty */
++				avail = 8u;             /* conservative half-FIFO burst prevents APB race overrun */
 +				break;
 +			}
-+			if (lsr & (1u << 5)) {          /* THRE: at least 8B room */
-+				avail = 8u;
++			if (!bulk && (lsr & (1u << 5))) { /* THRE: >= 8B room for small commands */
++				avail = 4u;
 +				break;
 +			}
 +			delay(5);
@@ -781,6 +787,16 @@ new file mode 100644
 +			wr8(cs.btif, BTIF_THR, buf[off + i]);
 +		}
 +		off += chunk;
++		/* Let APB write land and BTIF_LSR update before next poll */
++		delay(bulk ? 2 : 1);
++	}
++	if (bulk) {
++		for (unsigned spin = 0; spin < 20000u; spin++) {
++			if (rd32(cs.btif, BTIF_LSR) & (1u << 6)) {
++				break;
++			}
++			delay(5);
++		}
 +	}
 +	cs.last_tx_ns = cs_now_ns();
 +	return true;
@@ -987,6 +1003,8 @@ new file mode 100644
 +	unsigned n = 0;
 +	while ((rd32(cs.btif, BTIF_LSR) & 1u) && n < 4096u) {
 +		uint8_t b = (uint8_t)(rd32(cs.btif, BTIF_RBR) & 0xffu);
++		cs.rx_raw_tail[cs.rx_raw_cnt & 31u] = b;
++		cs.rx_raw_cnt++;
 +		stp_rx_byte(b);
 +		n++;
 +	}
@@ -1029,8 +1047,9 @@ new file mode 100644
 +		}
 +		cs_sleep_ms(1);
 +	}
-+	printf("BEGONIA BT: WMT %s timeout (%u ms, LSR=%#x, rxpkts=%u, crcerr=%u)\n",
-+	    tag, timeout_ms, rd32(cs.btif, BTIF_LSR), cs.stp_rx_pkts, cs.stp_crc_errs);
++	printf("BEGONIA BT: WMT %s timeout (%u ms, LSR=%#x IIR=%#x rxpkts=%u raw=%u crcerr=%u)\n",
++	    tag, timeout_ms, rd32(cs.btif, BTIF_LSR), rd32(cs.btif, 0x8u),
++	    cs.stp_rx_pkts, cs.rx_raw_cnt, cs.stp_crc_errs);
 +	return false;
 +}
 +
@@ -1334,6 +1353,7 @@ new file mode 100644
 +	pda_hdr[3] = (uint8_t)((pda_total >> 24) & 0xffu);
 +
 +	/* Send PDA header + body in 1000-byte fragments (matching Android DEFAULT_PATCH_FRAG_SIZE) */
++	uint64_t t0 = cs_now_ns();
 +	bool ok = false;
 +	lck_mtx_lock(&cs_io_lock);
 +	ok = btif_tx_raw(pda_hdr, sizeof(pda_hdr));
@@ -1344,7 +1364,8 @@ new file mode 100644
 +		off += frag;
 +	}
 +	lck_mtx_unlock(&cs_io_lock);
-+	cs_sleep_ms(5);
++	cs_sleep_ms(20);
++	uint64_t elapsed_ms = (cs_now_ns() - t0) / 1000000ull;
 +
 +	/* Record patch buildtime in EMI */
 +	cs_mmio_toio(cs.emi_kva + CONSYS_EMI_PATCH_BTIME, buf, 16u);
@@ -1355,8 +1376,9 @@ new file mode 100644
 +		printf("BEGONIA BT: PDA stream TX failed\n");
 +		return false;
 +	}
-+	printf("BEGONIA BT: PDA MCU patch sent (%u bytes -> %02x%02x%02x%02x)\n",
-+	    psize, addr_b[3], addr_b[2], addr_b[1], addr_b[0]);
++	printf("BEGONIA BT: PDA MCU patch sent (%u bytes -> %02x%02x%02x%02x in %llu ms, LSR=%#x raw=%u)\n",
++	    psize, addr_b[3], addr_b[2], addr_b[1], addr_b[0],
++	    (unsigned long long)elapsed_ms, rd32(cs.btif, BTIF_LSR), cs.rx_raw_cnt);
 +	return true;
 +}
 +
@@ -1385,15 +1407,27 @@ new file mode 100644
 +		return false;
 +	}
 +
-+	/* 3. WMT_RESET_CMD */
++	/* 3. WMT_RESET_CMD (retry once with wake pulse if CONNSYS is still finishing PDA copy) */
 +	static const uint8_t wmt_rst[] = { 0x01, 0x07, 0x01, 0x00, 0x04 };
-+	elen = sizeof(evt);
-+	if (!wmt_cmd("RESET", wmt_rst, sizeof(wmt_rst), evt, &elen, 3000) ||
-+	    elen < 5 || evt[4] != 0x00) {
-+		printf("BEGONIA BT: WMT_RESET failed (elen=%zu st=%#x 2600=%#x 216c=%#x cpupcr=%#x)\n",
++	bool rst_ok = false;
++	for (unsigned attempt = 0; attempt < 2u && !rst_ok; attempt++) {
++		if (attempt > 0u) {
++			lck_mtx_lock(&cs_io_lock);
++			btif_raise_wake();
++			lck_mtx_unlock(&cs_io_lock);
++			cs_sleep_ms(50);
++		}
++		elen = sizeof(evt);
++		if (wmt_cmd("RESET", wmt_rst, sizeof(wmt_rst), evt, &elen, 3000) &&
++		    elen >= 5 && evt[4] == 0x00) {
++			rst_ok = true;
++		}
++	}
++	if (!rst_ok) {
++		printf("BEGONIA BT: WMT_RESET failed (elen=%zu st=%#x 2600=%#x 216c=%#x cpupcr=%#x raw=%u)\n",
 +		    elen, elen >= 5 ? evt[4] : 0xffu,
 +		    rd32(cs.mcu, CONN_MCU_VER_READY), rd32(cs.mcu, 0x16cu),
-+		    rd32(cs.hif_on, CONN_HIF_ON_CPUPCR));
++		    rd32(cs.hif_on, CONN_HIF_ON_CPUPCR), cs.rx_raw_cnt);
 +		return false;
 +	}
 +
@@ -1463,6 +1497,20 @@ new file mode 100644
 +			return false;
 +		}
 +		printf("BEGONIA BT: WMT_FUNC_BT_ON succeeded!\n");
++	}
++
++	/* 8. Power on Wi-Fi subsystem (WFSYS/N9) when enabled: WMT_FUNC_CTRL(WIFI=3, ON=1) */
++	if (cs.wifi_enable) {
++		static const uint8_t wf_on[] = { 0x01, 0x06, 0x02, 0x00, 0x03, 0x01 };
++		elen = sizeof(evt);
++		if (wmt_cmd("FUNC_WIFI_ON", wf_on, sizeof(wf_on), evt, &elen, 3000) &&
++		    elen >= 5 && evt[0] == 0x02 && evt[1] == 0x06 && evt[4] == 0x00) {
++			cs.wifi_func_on = true;
++			printf("BEGONIA WIFI: WMT_FUNC_WIFI_ON succeeded!\n");
++		} else {
++			printf("BEGONIA WIFI: WMT_FUNC_WIFI_ON failed (elen=%zu st=%#x)\n",
++			    elen, elen >= 5 ? evt[4] : 0xffu);
++		}
 +	}
 +	return true;
 +}
@@ -2282,7 +2330,7 @@ new file mode 100644
 +	if (cs.bt_enable && !consys_bt_verify_and_register()) {
 +		printf("BEGONIA BT: HCI verify/register failed\n");
 +	}
-+	if (cs.wifi_enable) {
++	if (cs.wifi_enable && cs.wifi_func_on) {
 +		consys_wifi_bringup();
 +	}
 +	if (!cs.bt_up && !cs.wifi_up) {

@@ -173,7 +173,12 @@ cat > "$B/Info.plist" <<'EOP'
   <key>NSPrincipalClass</key><string>CHLDevice</string>
 </dict></plist>
 EOP
-printf "backboardd\n" > "$B/chlorophyll.deny"   # 22 Nov: SpringBoard gets a Metal device too; without one UIKit drew every material opaque
+printf "backboardd\nWidgetRenderer_Default\n" > "$B/chlorophyll.deny"   # 22 Nov: SpringBoard gets a Metal device too; 968d: WidgetRenderer_Default (RenderBox) uses native CPU renderer so 2x2 widgets never render black
+
+# 4b. Build tiny pure-ObjC libbgstui.dylib (/usr/lib/libbgstui.dylib — rdar:45025538 fix for .app/ executables)
+$CC -O2 -Wall -Wextra -Werror -dynamiclib -install_name "/usr/lib/libbgstui.dylib" \
+  -Wl,-not_for_dyld_shared_cache "$HERE/bgstui.c" -lobjc -o "$OUT/bgmtl/libbgstui.dylib"
+xcrun strip -x "$OUT/bgmtl/libbgstui.dylib"
 
 # 5. Build OpenGLES / EAGL / libOSMesa.8.dylib / bgl-launch payload (Panfrost + Softpipe)
 cp -f "$OUT/bgmtl/libdrm.2.dylib" "$DRM_LINK/libdrm.2.dylib"
@@ -232,6 +237,7 @@ BINARIES=(
   "$OUT/bgmtl/libdrm.2.dylib"
   "$OUT/bgmtl/libbgair.dylib"
   "$OUT/bgmtl/bgmtl-inject.dylib"
+  "$OUT/bgmtl/libbgstui.dylib"
   "$OUT/bgmtl/BlueTool"
   "$B/libdrm.2.dylib"
   "$B/libbgair.dylib"

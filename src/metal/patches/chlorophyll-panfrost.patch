@@ -26,7 +26,7 @@ index 004d327..f7ad57e 100644
        /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
        if (n->num < 5) {
 diff --git a/air/air_metal.c b/air/air_metal.c
-index 67912be..b9035a8 100644
+index 67912be..cdf9410 100644
 --- a/air/air_metal.c
 +++ b/air/air_metal.c
 @@ -45,6 +45,11 @@
@@ -108,7 +108,7 @@ index 67912be..b9035a8 100644
  };
  
  /* the libdrm stand-in's IOSurface calls (gpu/freedreno-sweet/sweet_drm.c); struct sweet_gpu_surface_bo, first 48 bytes (ABI minor 0 layout,
-@@ -496,6 +531,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -496,6 +531,41 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
      */
     NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
              type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
@@ -118,13 +118,39 @@ index 67912be..b9035a8 100644
 +    * blend), fs.uses_discard (forward pixel kill, early-Z, side effects), fs.needs_quad_helper_invocations
 +    * (derivatives at primitive edges), writes_memory and the system values. Nothing on this path gathered it, so
 +    * Mali made those decisions on zeros. Done after nir_lower_io, so it sees the store_output/load_input form the
-+    * driver gets; the fields the frontend sets by hand (origin, depth layout, binding counts) are not touched.
++    * driver gets.
++    *
++    * Begonia 968d: nir_shader_gather_info() clears images_used and textures_used and only refills them from
++    * deref-based intrinsics, whereas air_to_nir emits index-based image_load/image_store without nir_var_image.
++    * Panfrost's pan_shader_compile() computes info->attribute_count += BITSET_LAST_BIT(s->info.images_used);
++    * with images_used wiped to 0, compute image_store shaders (VideoToolbox VTMTSComputeFunction) emitted
++    * attributes=NULL and faulted Mali slot 1 at addr=0x8 (0 + image_idx*8). Preserve the frontend's masks/counts.
 +    */
++   uint32_t saved_ubos = nir->info.num_ubos;
++   uint32_t saved_ssbos = nir->info.num_ssbos;
++   uint32_t saved_textures = nir->info.num_textures;
++   uint32_t saved_images = nir->info.num_images;
++   bool saved_writes_mem = nir->info.writes_memory;
++   BITSET_WORD saved_tex_used[ARRAY_SIZE(nir->info.textures_used)];
++   BITSET_WORD saved_img_used[ARRAY_SIZE(nir->info.images_used)];
++   memcpy(saved_tex_used, nir->info.textures_used, sizeof(saved_tex_used));
++   memcpy(saved_img_used, nir->info.images_used, sizeof(saved_img_used));
++
 +   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++
++   nir->info.num_ubos = MAX2(nir->info.num_ubos, saved_ubos);
++   nir->info.num_ssbos = MAX2(nir->info.num_ssbos, saved_ssbos);
++   nir->info.num_textures = MAX2(nir->info.num_textures, saved_textures);
++   nir->info.num_images = MAX2(nir->info.num_images, saved_images);
++   nir->info.writes_memory |= saved_writes_mem;
++   for (unsigned i = 0; i < ARRAY_SIZE(saved_tex_used); i++)
++      nir->info.textures_used[i] |= saved_tex_used[i];
++   for (unsigned i = 0; i < ARRAY_SIZE(saved_img_used); i++)
++      nir->info.images_used[i] |= saved_img_used[i];
  }
  
  struct rwa_device *
-@@ -523,30 +567,56 @@ rwa_device_open(char *why, size_t why_size)
+@@ -523,30 +593,56 @@ rwa_device_open(char *why, size_t why_size)
     bool software = debug_get_bool_option("RWA_SOFTWARE", false);
     device->software = software;
  
@@ -198,7 +224,7 @@ index 67912be..b9035a8 100644
        static const driOptionDescription freedreno_options[] = {
  #include "freedreno/driinfo_freedreno.h"
        };
-@@ -921,6 +991,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+@@ -921,6 +1017,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     { 553, "MTLPixelFormatBGRA10_XR_sRGB (as RGBA16Float)", PIPE_FORMAT_R16G16B16A16_FLOAT },
     { 554, "MTLPixelFormatBGR10_XR (as BGRA8)",         PIPE_FORMAT_B8G8R8A8_UNORM },
     { 555, "MTLPixelFormatBGR10_XR_sRGB (as BGRA8 sRGB)", PIPE_FORMAT_B8G8R8A8_SRGB },
@@ -210,7 +236,7 @@ index 67912be..b9035a8 100644
     { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
     { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
     { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
-@@ -1148,9 +1223,9 @@ struct rwa_surface_import {
+@@ -1148,9 +1249,9 @@ struct rwa_surface_import {
   * orders work on a reused resource exactly as on a long-lived one. Imported surfaces are never pooled. Entries go after
   * 2 s; at most TEX_POOL_N of them and TEX_POOL_BYTES in all. RWA_TEX_POOL=0 turns it off.
   */
@@ -223,7 +249,7 @@ index 67912be..b9035a8 100644
  static struct {
     struct rwa_device *dev;
     struct pipe_resource *res;
-@@ -1646,12 +1721,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+@@ -1646,12 +1747,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
         * is cached per surface ID together with a reference to the first resource made from it, which keeps that GEM handle
         * open, so a later import of the same surface asks the kernel nothing and freedreno's handle table hands back the same
         * BO. IOSurface IDs come from an increasing counter; the size and pixel format are part of the key besides. */
@@ -247,7 +273,7 @@ index 67912be..b9035a8 100644
           if (sbo_cache[k].res && sbo_cache[k].dev == device && sbo_cache[k].id == import->id && sbo_cache[k].w == width &&
               sbo_cache[k].h == height && sbo_cache[k].f == fmt->pipe) { sbo_slot = k; break; }
           if (!sbo_cache[k].res || sbo_cache[k].used < sbo_cache[sbo_victim].used) sbo_victim = k;
-@@ -1791,6 +1873,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+@@ -1791,6 +1899,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     return texture;
  }
  
@@ -266,7 +292,7 @@ index 67912be..b9035a8 100644
  struct rwa_texture *
  rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                     char *why, size_t why_size)
-@@ -1835,6 +1929,36 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
+@@ -1835,6 +1955,36 @@ rwa_texture_flush_surface(struct rwa_texture *texture)
   * the GPU wrote (no cache maintenance, no wait). QuartzCore copies its framebuffer into a texture for every backdrop blur; done
   * on the CPU that read stale cache lines (white materials) or needed a full clean of a 10 MB surface. Refuses (-1, the caller
   * copies on the CPU instead) when the formats are not copy-compatible. */
@@ -303,7 +329,7 @@ index 67912be..b9035a8 100644
  int
  rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, const unsigned so[3],
                   struct rwa_texture *dst, unsigned dlevel, unsigned dslice, const unsigned dorg[3], const unsigned size[3])
-@@ -1847,6 +1971,32 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
+@@ -1847,6 +1997,32 @@ rwa_texture_copy(struct rwa_texture *src, unsigned slevel, unsigned sslice, cons
     struct pipe_box box;
     u_box_3d((int)so[0], (int)so[1], (int)(so[2] + sslice), (int)size[0], (int)size[1], (int)(size[2] ? size[2] : 1), &box);
     struct pipe_context *pipe = src->device->pipe;
@@ -336,7 +362,7 @@ index 67912be..b9035a8 100644
     pipe->resource_copy_region(pipe, dst->res, dlevel, dorg[0], dorg[1], dorg[2] + dslice, src->res, slevel, &box);
     return 0;
  }
-@@ -1861,30 +2011,10 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture)
+@@ -1861,30 +2037,10 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture)
     if (!texture || !texture->res || texture->res->last_level == 0)
        return -1;
     struct pipe_resource *res = texture->res;
@@ -371,7 +397,7 @@ index 67912be..b9035a8 100644
  }
  
  /* Unbind the framebuffer if it holds this texture, before its surface (and the resource under it) goes. */
-@@ -1899,6 +2029,69 @@ fb_release_texture(struct rwa_device *device, struct rwa_texture *t)
+@@ -1899,6 +2055,69 @@ fb_release_texture(struct rwa_device *device, struct rwa_texture *t)
     device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
     memset(device->fb_color, 0, sizeof(device->fb_color));
     device->fb_depth = NULL;
@@ -441,7 +467,7 @@ index 67912be..b9035a8 100644
  }
  
  
-@@ -1908,9 +2101,11 @@ rwa_texture_destroy(struct rwa_texture *texture)
+@@ -1908,9 +2127,11 @@ rwa_texture_destroy(struct rwa_texture *texture)
     if (!texture)
        return;
     /* The framebuffer may still hold its surface (draws leave it bound): let go of it first. */
@@ -455,7 +481,7 @@ index 67912be..b9035a8 100644
     }
     argbuf_scrub(texture->device, NULL, texture, NULL);
     /* The view first: it holds a reference of its own on the resource. Nothing has to
-@@ -4133,6 +4328,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4133,6 +4354,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           if (!t->view) {
              struct pipe_sampler_view tmpl = { 0 };
              u_sampler_view_default_template(&tmpl, t->res, t->res->format);
@@ -466,7 +492,7 @@ index 67912be..b9035a8 100644
              t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
              if (!t->view) {
                 say(why, why_size, "%s would not make a sampler view of the %s bound at "
-@@ -4225,13 +4424,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+@@ -4225,13 +4450,18 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
        }
     }
  
@@ -487,7 +513,7 @@ index 67912be..b9035a8 100644
           int sidx = info->tex_sampler[t];
           if (sidx >= 0 && sidx < RWA_MAX_TEXTURES && orig[sidx]) {
              samplers[t] = orig[sidx];
-@@ -4405,6 +4609,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -4405,6 +4635,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
        .grid = { groups[0], groups[1], groups[2] },
     };
     pipe->launch_grid(pipe, &grid);
@@ -495,7 +521,7 @@ index 67912be..b9035a8 100644
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
      * say which dispatch did not come back -- and because the buffers are mapped the
-@@ -4431,6 +4636,7 @@ rwa_flush(struct rwa_device *device)
+@@ -4431,6 +4662,7 @@ rwa_flush(struct rwa_device *device)
  {
     struct pipe_fence_handle *fence = NULL;
     device->pipe->flush(device->pipe, &fence, 0);
@@ -503,7 +529,7 @@ index 67912be..b9035a8 100644
     return (struct rwa_fence *)fence;
  }
  
-@@ -5193,6 +5399,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+@@ -5193,6 +5425,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
      * -- the same trap delete_compute_state is about.
      */
     state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
@@ -511,7 +537,7 @@ index 67912be..b9035a8 100644
     state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
     free(state);
  }
-@@ -7112,6 +7319,7 @@ rwa_render_destroy(struct rwa_render *render)
+@@ -7112,6 +7345,7 @@ rwa_render_destroy(struct rwa_render *render)
        pipe->set_vertex_buffers(pipe, 0, NULL);
        pipe->delete_vertex_elements_state(pipe, render->velem);
     }
@@ -519,7 +545,7 @@ index 67912be..b9035a8 100644
     if (render->vbuf)
        pipe_resource_reference(&render->vbuf, NULL);
  
-@@ -7190,9 +7398,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7190,9 +7424,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
           say(why, why_size, "colour attachment %u (%s) was made without MTLTextureUsageRenderTarget", i, t->format_name);
           goto fail;
        }
@@ -538,7 +564,7 @@ index 67912be..b9035a8 100644
        fb.cbufs[i] = surf[i];
     }
     if (present == 0 && !clear->depth) {
-@@ -7200,9 +7414,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
+@@ -7200,9 +7440,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_clear *clear, char
     }
     if (clear->depth) {
        struct rwa_texture *t = clear->depth;
@@ -552,7 +578,7 @@ index 67912be..b9035a8 100644
        fb.zsbuf = zsurf;
     }
     fb.width = w;
-@@ -7235,7 +7450,9 @@ fail:
+@@ -7235,7 +7476,9 @@ fail:
  
  /* Chlorophyll: freedreno's debug flags, present only in a build that links the freedreno driver (the host build runs
   * softpipe). FD_DBG_SYSMEM (bit 9) makes every batch render in sysmem instead of tiling through GMEM. */
@@ -562,7 +588,7 @@ index 67912be..b9035a8 100644
  
  int
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
-@@ -7444,6 +7661,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7444,6 +7687,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      */
     unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
     unsigned w = 0, h = 0, present = 0;
@@ -571,7 +597,7 @@ index 67912be..b9035a8 100644
     for (unsigned i = 0; i < draw->color_count; i++) {
        struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
        char what[48];
-@@ -7451,6 +7670,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7451,6 +7696,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
         * cbuf). The wallpaper poster's passes have one, and failing them tripped its watchdog. */
        if (!t)
           continue;
@@ -587,7 +613,7 @@ index 67912be..b9035a8 100644
        snprintf(what, sizeof(what), "colour attachment %u", i);
        if (!attachment_shape_fits(t, samples, what, why, why_size))
           return -1;
-@@ -7465,16 +7693,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7465,16 +7719,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
               render->shape.color_format[i]);
           return -1;
        }
@@ -611,7 +637,7 @@ index 67912be..b9035a8 100644
     }
  
     /* The depth/stencil attachment, by the same checks and one more: it is the only
-@@ -7502,8 +7733,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7502,8 +7759,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                              "could be drawn into", t->format_name);
           return -1;
        }
@@ -622,7 +648,7 @@ index 67912be..b9035a8 100644
        if (present == 0) {
           w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
           h = th;
-@@ -7530,7 +7761,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7530,7 +7787,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     }
  
     /* The framebuffer, from the caller's own textures: each texture's cached surface (texture_surface), so the
@@ -631,7 +657,7 @@ index 67912be..b9035a8 100644
      */
     struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
     struct pipe_surface *zsurf = NULL;
-@@ -7541,26 +7772,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7541,26 +7798,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * the next driver rather than by this comment.
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -669,7 +695,7 @@ index 67912be..b9035a8 100644
           return -1;
        }
        fb.zsbuf = zsurf;
-@@ -7577,17 +7810,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7577,17 +7836,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * patched from the resource (patch_fb_read_sysmem) is exact. Sticky for the process: such a batch can be flushed
      * by a later call, and a client that fetches at all (CoreAnimation) does so every frame.
      */
@@ -697,7 +723,7 @@ index 67912be..b9035a8 100644
        pipe->texture_barrier(pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
  
     /* The viewport, and now its z as well. Gallium's window depth is
-@@ -7597,23 +7839,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7597,23 +7865,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * freedreno hands exactly that to GRAS_CL_Z_CLAMP). The default is { 0, 1 }, the
      * identity, which is the 1.0/0.0 every draw before depth existed used.
      */
@@ -741,7 +767,7 @@ index 67912be..b9035a8 100644
  
     {
        /* Chlorophyll: Metal's scissor test (see rwa_draw.scissor), clamped to the attachment as Metal requires. */
-@@ -7624,24 +7871,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7624,24 +7897,51 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           unsigned y1 = MIN2((uint64_t)draw->scissor[1] + draw->scissor[3], h);
           sc = (struct pipe_scissor_state){ .minx = x0, .miny = y0, .maxx = x1, .maxy = y1 };
        }
@@ -803,7 +829,7 @@ index 67912be..b9035a8 100644
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -7712,7 +7986,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -7712,7 +8012,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
      * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
      * other order worked; it worked by permission and not by contract.
      */
@@ -886,7 +912,7 @@ index d452c3a..3472760 100644
        bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
  
 diff --git a/inject/bgmtl_inject.m b/inject/bgmtl_inject.m
-index 943d9ac..da68706 100644
+index 943d9ac..dc7426b 100644
 --- a/inject/bgmtl_inject.m
 +++ b/inject/bgmtl_inject.m
 @@ -24,6 +24,7 @@
@@ -897,12 +923,16 @@ index 943d9ac..da68706 100644
  #include <execinfo.h>
  #include <fcntl.h>
  #include <pthread.h>
-@@ -52,6 +53,59 @@ static const char *const kAllow[] = { "com.apple.MercuryPoster", NULL };
- static volatile int g_failures, g_registered, g_bb;
+@@ -49,9 +50,64 @@ extern int bgmtl_gpu_state(unsigned *abi_minor);
+ #define F_BB_STATE "/private/var/tmp/bgmtl-bb.state"
+ 
+ static const char *const kAllow[] = { "com.apple.MercuryPoster", NULL };
+-static volatile int g_failures, g_registered, g_bb;
++static volatile int g_failures, g_registered, g_claiming, g_bb;
  static volatile unsigned g_completed;
  
-+/* Exported so Chlorophyll.bundle only stands down when bgmtl-inject actually registered a device. */
-+int bgmtl_inject_did_register(void) { return g_registered; }
++/* Exported so Chlorophyll.bundle only stands down while bgmtl-inject is claiming or owns a device. */
++int bgmtl_inject_did_register(void) { return g_registered || g_claiming; }
 +
 +static void ilog(const char *fmt, ...);
 +static int exists(const char *p);
@@ -912,6 +942,7 @@ index 943d9ac..da68706 100644
 + * before main() so SpringBoard gets Split1080_Wide on its very first status bar query.
 + */
 +static Class g_bg_stui_ios_cls;
++static Class g_bg_stui_fallback_cls;
 +static Class (*g_orig_stui_ios_vp)(id, SEL, id, id);
 +static volatile int g_bg_stui_hooked;
 +static int g_bg_stui_logged;
@@ -922,7 +953,7 @@ index 943d9ac..da68706 100644
 +bg_inject_stui_ios_vp(id self, SEL _cmd, id screen, id info)
 +{
 +   Class c = g_orig_stui_ios_vp ? g_orig_stui_ios_vp(self, _cmd, screen, info) : Nil;
-+   if (!c && self == (id)g_bg_stui_ios_cls) {
++   if ((!c || (g_bg_stui_fallback_cls && c == g_bg_stui_fallback_cls)) && self == (id)g_bg_stui_ios_cls) {
 +      c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080_Wide");
 +      if (!c) c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080");
 +      if (c && !g_bg_stui_logged) {
@@ -949,6 +980,7 @@ index 943d9ac..da68706 100644
 +   Method m = class_getClassMethod(cls, sel);
 +   if (!m) { g_bg_stui_hooked = 1; return; }
 +   g_bg_stui_ios_cls = cls;
++   g_bg_stui_fallback_cls = NSClassFromString(@"STUIStatusBarVisualProvider_Fallback");
 +   g_orig_stui_ios_vp = (Class (*)(id, SEL, id, id))method_setImplementation(m, (IMP)bg_inject_stui_ios_vp);
 +   g_bg_stui_hooked = 1;
 +   ilog("%s: stui iOS visualProvider hooked (constructor)", prog);
@@ -957,7 +989,7 @@ index 943d9ac..da68706 100644
  static void
  ilog(const char *fmt, ...)
  {
-@@ -73,6 +127,37 @@ exists(const char *p)
+@@ -73,6 +129,37 @@ exists(const char *p)
     return stat(p, &st) == 0;
  }
  
@@ -995,7 +1027,7 @@ index 943d9ac..da68706 100644
  // The boot the state was written in (kern.bootsessionuuid; kern.boottime moves when the RTC is set, bgl-launch found): a launch that
  // never reached "alive" in an EARLIER boot was ended by the reboot (or by RunningBoard suspending the extension, which stops the
  // watchdog's clock), not by a crash, and does not count.
-@@ -290,10 +375,30 @@ install_diag(void)
+@@ -290,10 +377,30 @@ install_diag(void)
     method_setImplementation(m, (IMP)bgmtl_dnrs);
  }
  
@@ -1026,7 +1058,7 @@ index 943d9ac..da68706 100644
     if (exists(F_BB_OFF)) { ilog("backboardd: %s present, stock", F_BB_OFF); return; }
     int crashtest = 0;
     FILE *a = fopen(F_BB_ARM, "r");
-@@ -324,10 +429,14 @@ bb_init(void)
+@@ -324,10 +431,14 @@ bb_init(void)
        setenv("BGMTL_SYNC", "1", 1);
        ilog("backboardd: BGMTL_SYNC=1 (synchronous commits)");
     }
@@ -1043,7 +1075,15 @@ index 943d9ac..da68706 100644
     if (exists("/private/var/tmp/bgmtl-bb.full")) {     // experiment: full redraws (the first live run showed stale regions)
        setenv("CA_DISABLE_DIRTY_REGIONS", "1", 1);
        ilog("backboardd: CA_DISABLE_DIRTY_REGIONS=1");
-@@ -359,6 +468,8 @@ bgmtl_inject_init(void)
+@@ -340,6 +451,7 @@ bb_init(void)
+    void (*add)(id) = (void (*)(id))dlsym(RTLD_DEFAULT, "MTLAddDevice");
+    NSArray *(*all)(void) = (NSArray * (*)(void))dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+    if (!add || !all) { ilog("backboardd: Metal registration entry points missing: stock"); return; }
++   g_claiming = 1;
+    ilog("backboardd: devices before registration: %lu", (unsigned long)[all() count]);
+    install_diag();
+    bb_watch_exit();
+@@ -359,6 +471,8 @@ bgmtl_inject_init(void)
           bb_init();
           return;
        }
@@ -1052,11 +1092,46 @@ index 943d9ac..da68706 100644
        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
        int allowed = 0;
        for (const char *const *a = kAllow; *a; a++)
+@@ -380,16 +494,32 @@ bgmtl_inject_init(void)
+       int st = bgmtl_gpu_state(&minor);
+       if (st != 1) { ilog("GPU state %d (1 = ready): staying stock", st); write_state(unclean, 1); return; }
+       // gate 5
++      setenv("CI_USE_MTL_DAG_FOR_CIKL_SRC", "0", 0);
++      setenv("CA_USE_CGTEXTUREDATA", "0", 0);
++      setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 0);
++      CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++      CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++      CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+       id dev = bgmtl_create_device();
+       if (!dev) { ilog("no device could be made (sandbox? GPU?): staying stock"); write_state(unclean, 1); return; }
+       void (*add)(id) = (void (*)(id))dlsym(RTLD_DEFAULT, "MTLAddDevice");
+       if (!add) { ilog("MTLAddDevice not found: staying stock"); write_state(unclean, 1); return; }
+       // MTLAddDevice asserts `_deviceArray != NULL` until Metal has enumerated once (found in the first live run: abort in the
+-      // constructor, before main). MTLCopyAllDevices builds that array; in this process it answers without a GPU service.
++      // constructor, before main). MTLCopyAllDevices builds that array; mark g_claiming=1 before calling it so Chlorophyll.bundle
++      // yields instead of registering a first device right before our MTLAddDevice(dev) (968c double-device crash fix).
+       NSArray *(*all)(void) = (NSArray * (*)(void))dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+       if (!all) { ilog("MTLCopyAllDevices not found: staying stock"); write_state(unclean, 1); return; }
++      g_claiming = 1;
+       NSArray *pre = all();
+-      ilog("devices before registration: %lu", (unsigned long)[pre count]);
++      unsigned long pre_count = (unsigned long)[pre count];
++      ilog("devices before registration: %lu", pre_count);
++      if (pre_count > 0) {
++         ilog("%s: Metal device already registered (%lu); skipping duplicate MTLAddDevice", [bid UTF8String], pre_count);
++         [dev release];
++         g_registered = 1;
++         write_state(0, 1);
++         return;
++      }
+       install_diag();
+       add(dev);
+       g_registered = 1;
 diff --git a/plugin/chlorophyll_plugin.m b/plugin/chlorophyll_plugin.m
-index d36d906..b804593 100644
+index d36d906..85d89ee 100644
 --- a/plugin/chlorophyll_plugin.m
 +++ b/plugin/chlorophyll_plugin.m
-@@ -24,7 +24,73 @@
+@@ -24,7 +24,75 @@
  #include "../src/bgmtl.m"
  #include <mach-o/dyld.h>
  #include <os/log.h>
@@ -1090,6 +1165,7 @@ index d36d906..b804593 100644
 + * (narrow notch, wide left/right ears fitting Begonia's 360 pt canvas and waterdrop notch).
 + */
 +static Class g_bg_stui_ios_cls;
++static Class g_bg_stui_fallback_cls;
 +static Class (*g_orig_stui_ios_vp)(id, SEL, id, id);
 +static int g_bg_stui_hooked;
 +static int g_bg_stui_logged;
@@ -1098,7 +1174,7 @@ index d36d906..b804593 100644
 +bg_stui_ios_vp(id self, SEL _cmd, id screen, id info)
 +{
 +   Class c = g_orig_stui_ios_vp ? g_orig_stui_ios_vp(self, _cmd, screen, info) : Nil;
-+   if (!c && self == (id)g_bg_stui_ios_cls) {
++   if ((!c || (g_bg_stui_fallback_cls && c == g_bg_stui_fallback_cls)) && self == (id)g_bg_stui_ios_cls) {
 +      c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080_Wide");
 +      if (!c) c = NSClassFromString(@"STUIStatusBarVisualProvider_Split1080");
 +      if (c && !g_bg_stui_logged) {
@@ -1123,6 +1199,7 @@ index d36d906..b804593 100644
 +   Method m = class_getClassMethod(cls, sel);
 +   if (!m) { g_bg_stui_hooked = 1; return; }
 +   g_bg_stui_ios_cls = cls;
++   g_bg_stui_fallback_cls = NSClassFromString(@"STUIStatusBarVisualProvider_Fallback");
 +   g_orig_stui_ios_vp = (Class (*)(id, SEL, id, id))method_setImplementation(m, (IMP)bg_stui_ios_vp);
 +   g_bg_stui_hooked = 1;
 +   chl_filelog("stui iOS visualProvider hooked");
@@ -1130,7 +1207,7 @@ index d36d906..b804593 100644
  static os_log_t
  chl_log(void)
  {
-@@ -68,6 +134,15 @@ chl_inject_loaded(void)
+@@ -68,6 +136,15 @@ chl_inject_loaded(void)
     return 0;
  }
  
@@ -1146,7 +1223,7 @@ index d36d906..b804593 100644
  @interface CHLDevice : BGMTLDevice
  @end
  
-@@ -79,7 +154,7 @@ chl_refusal(unsigned *minor)
+@@ -79,7 +156,7 @@ chl_refusal(unsigned *minor)
     if (chl_exists("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.off")) return "chlorophyll.off exists";
     if (chl_listed("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.deny", name) == 1) return "listed in chlorophyll.deny";
     if (chl_listed("/System/Library/Extensions/Chlorophyll.bundle/chlorophyll.allow", name) == 0) return "chlorophyll.allow exists and does not list it";
@@ -1155,7 +1232,7 @@ index d36d906..b804593 100644
     /* backboardd's Metal mode belongs to bgl-launch and the inject (compositor profile, readback, watchdog); when they chose
      * the CPU renderer (bgmtl-bb.off) that is the fallback, and a plugin device there composited without the compositor
      * profile (static areas showed the zoomed wallpaper) */
-@@ -89,6 +164,11 @@ chl_refusal(unsigned *minor)
+@@ -89,6 +166,11 @@ chl_refusal(unsigned *minor)
  }
  
  @implementation CHLDevice
@@ -1167,7 +1244,7 @@ index d36d906..b804593 100644
  /*
   * Refused here, before an object exists: Metal does [[class alloc] initWithAcceleratorPort:], and an object released
   * before _MTLDevice's -init ran crashes in its -dealloc (dispatch_release(NULL); backboardd crash-looped, 2026-10-24).
-@@ -96,10 +176,12 @@ chl_refusal(unsigned *minor)
+@@ -96,10 +178,12 @@ chl_refusal(unsigned *minor)
   */
  + (instancetype)allocWithZone:(struct _NSZone *)zone
  {
@@ -1180,7 +1257,7 @@ index d36d906..b804593 100644
        return nil;
     }
     return [super allocWithZone:zone];
-@@ -116,6 +198,7 @@ chl_refusal(unsigned *minor)
+@@ -116,6 +200,7 @@ chl_refusal(unsigned *minor)
     self = [super initWithAcceleratorPort:port];
     if (self && ![self rwa]) {
        os_log(chl_log(), "%{public}s[%d]: no device: the GPU user client could not be opened (sandbox?)", name, getpid());
@@ -1188,7 +1265,7 @@ index d36d906..b804593 100644
        [self release];   /* fully initialized here: BGMTLDevice's own teardown, as bgmtl_create_device does */
        return nil;
     }
-@@ -135,7 +218,16 @@ chl_refusal(unsigned *minor)
+@@ -135,7 +220,16 @@ chl_refusal(unsigned *minor)
         * Off: those images are decoded and uploaded as ordinary textures.
         */
        setenv("CA_USE_CGTEXTUREDATA", "0", 0);
@@ -1206,7 +1283,7 @@ index d36d906..b804593 100644
     return self;
  }
 diff --git a/src/bgmtl.m b/src/bgmtl.m
-index b3a614e..5e39644 100644
+index b3a614e..da16209 100644
 --- a/src/bgmtl.m
 +++ b/src/bgmtl.m
 @@ -18,8 +18,10 @@
@@ -1703,7 +1780,21 @@ index b3a614e..5e39644 100644
     for (BGWork *w in _work) {
        if (w->kind == BG_WORK_DISPATCH) {
           struct rwa_buffer *bufs[BG_MAX_BINDINGS] = { NULL };
-@@ -1120,6 +1394,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1106,7 +1380,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+          }
+          struct rwa_texture *texs[BG_MAX_TEX] = { NULL };
+          struct rwa_sampler *smps[BG_MAX_TEX] = { NULL };
+-         for (unsigned i = 0; i < w->texture_count; i++) texs[i] = [(BGMTLTexture *)w->textures[i] rwaTextureSampled];
++         for (unsigned i = 0; i < w->texture_count; i++) {
++            BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
++            BOOL write_only = t && [t isKindOfClass:[BGMTLTexture class]] &&
++                              ([t usage] & MTLTextureUsageShaderWrite) && !([t usage] & MTLTextureUsageShaderRead);
++            texs[i] = write_only ? [t rwaTexture] : [t rwaTextureSampled];
++         }
+          for (unsigned i = 0; i < w->sampler_count; i++) smps[i] = [(BGMTLSampler *)w->samplers[i] rwaSampler];
+          struct rwa_bindings b = { .buffers = bufs, .buffer_count = w->count, .textures = texs, .texture_count = w->texture_count,
+                                    .samplers = smps, .sampler_count = w->sampler_count };
+@@ -1120,6 +1399,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           struct rwa_clear cl;
           memset(&cl, 0, sizeof(cl));
           cl.color = colors; cl.color_count = w->color_count; cl.color_mask = w->clear_mask;
@@ -1712,7 +1803,19 @@ index b3a614e..5e39644 100644
           memcpy(cl.color_value, w->clear_vals, sizeof(cl.color_value));
           if (w->depth) cl.depth = [(BGMTLTexture *)w->depth rwaTexture];
           if (w->clear_depth_set) cl.clear_depth = &w->clear_depth;
-@@ -1148,6 +1424,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1142,12 +1423,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+          }
+          struct rwa_texture *texs[BG_MAX_TEX] = { NULL }, *colors[8] = { NULL };
+          struct rwa_sampler *smps[BG_MAX_TEX] = { NULL };
+-         for (unsigned i = 0; i < w->texture_count; i++) texs[i] = [(BGMTLTexture *)w->textures[i] rwaTextureSampled];
++         for (unsigned i = 0; i < w->texture_count; i++) {
++            BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
++            BOOL write_only = t && [t isKindOfClass:[BGMTLTexture class]] &&
++                              ([t usage] & MTLTextureUsageShaderWrite) && !([t usage] & MTLTextureUsageShaderRead);
++            texs[i] = write_only ? [t rwaTexture] : [t rwaTextureSampled];
++         }
+          for (unsigned i = 0; i < w->sampler_count; i++) smps[i] = [(BGMTLSampler *)w->samplers[i] rwaSampler];
+          for (unsigned i = 0; i < w->color_count; i++) colors[i] = [(BGMTLTexture *)w->color[i] rwaTexture];
           struct rwa_draw dr;
           memset(&dr, 0, sizeof(dr));
           dr.color = colors; dr.color_count = w->color_count;
@@ -1721,7 +1824,7 @@ index b3a614e..5e39644 100644
           dr.clear_color = w->clear ? w->clear_color : NULL;
           if (w->depth) dr.depth = [(BGMTLTexture *)w->depth rwaTexture];
           if (w->clear_depth_set) dr.clear_depth = &w->clear_depth;
-@@ -1155,6 +1433,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1155,6 +1443,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           if (w->depth_state) dr.depth_stencil = [(BGMTLDepthStencil *)w->depth_state rwaState];
           dr.stencil_reference[0] = w->stencil_ref[0]; dr.stencil_reference[1] = w->stencil_ref[1];
           if (w->have_range) dr.depth_range = w->depth_range;
@@ -1729,7 +1832,7 @@ index b3a614e..5e39644 100644
           if (w->have_scissor) dr.scissor = w->scissor;
           dr.vertex = (struct rwa_bindings){ .buffers = vb, .buffer_count = w->vcount };
           dr.fragment = (struct rwa_bindings){ .buffers = fb, .buffer_count = w->count, .textures = texs, .texture_count = w->texture_count,
-@@ -1169,8 +1448,120 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1169,8 +1458,120 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           /* A draw the runtime refuses is skipped and logged, and the rest of the command buffer still runs. Failing the
            * whole command buffer left the frame's later passes undrawn (the wallpaper area black or grey, stale wedges in
            * the poster editor) and counted towards the watchdog that switches Metal off. */
@@ -1850,7 +1953,7 @@ index b3a614e..5e39644 100644
           // debugging (/private/var/tmp/bgmtl.dumpatt with the trace): colour 0 right after each blur-chain draw, before any
           // later draw of the pass touches it
           if (bg_trace() && w->color_count && w->color[0] && access("/private/var/tmp/bgmtl.dumpatt", F_OK) == 0 &&
-@@ -1194,8 +1585,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1194,8 +1595,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        } else if (w->kind == BG_WORK_MIPMAPS) {
           if (rwa_texture_generate_mipmaps([(BGMTLTexture *)w->dst rwaTexture]) != 0)
              BG_LOG("blit: generateMipmapsForTexture: no mip chain made\n");
@@ -1861,7 +1964,7 @@ index b3a614e..5e39644 100644
                                    (const unsigned[3]){ (unsigned)w->t_sorg[0], (unsigned)w->t_sorg[1], (unsigned)w->t_sorg[2] },
                                    [(BGMTLTexture *)w->dst rwaTexture], (unsigned)w->t_dlevel, (unsigned)w->t_dslice,
                                    (const unsigned[3]){ (unsigned)w->t_dorg[0], (unsigned)w->t_dorg[1], (unsigned)w->t_dorg[2] },
-@@ -1210,12 +1601,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1210,12 +1611,30 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
              memmove((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, (uint8_t *)[(BGMTLBuffer *)w->src contents] + w->src_off, w->size);
           else
              memset((uint8_t *)[(BGMTLBuffer *)w->dst contents] + w->dst_off, w->fill, w->size);
@@ -1892,7 +1995,7 @@ index b3a614e..5e39644 100644
     dispatch_group_enter(_done);
     // In the compositor "scheduled" is reported only when the GPU has FINISHED: the render server hands a framebuffer to the
     // display from the scheduled notification / waitUntilScheduled, and this display path has no GPU write fence on the surface,
-@@ -1231,6 +1640,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1231,6 +1650,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        _status = 3;   // Scheduled
     struct rwa_fence *fence = _status != 5 ? rwa_flush([dev rwa]) : NULL;
     uint64_t t_flushed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -1900,7 +2003,7 @@ index b3a614e..5e39644 100644
     bg_unlock();
     if (!defer_scheduled) {
        for (void (^h)(id) in _scheduled) h(self);
-@@ -1265,6 +1675,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1265,6 +1685,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
           [self bgFailWith:[NSString stringWithUTF8String:w2] code:3];
        else
           _status = 4;   // Completed: the fence has been paid
@@ -1913,7 +2016,7 @@ index b3a614e..5e39644 100644
        rwa_fence_release([dev rwa], fence);
        [self bgCompleteFrom:t_begin];
        dispatch_group_leave(_done);
-@@ -1285,18 +1701,76 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1285,18 +1711,76 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     // round trip per attachment per commit over 10 MB surfaces (the largest cost in the first Metal-compositor profiles).
     static int in_compositor = -1;
     if (in_compositor < 0) in_compositor = getenv("BGMTL_BB") != NULL;
@@ -1932,7 +2035,7 @@ index b3a614e..5e39644 100644
 +         } else if (w->kind == BG_WORK_DISPATCH) {
 +            for (unsigned i = 0; i < w->texture_count; i++) {
 +               BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
-+               if (t && [t isKindOfClass:[BGMTLTexture class]] && ([t usage] & MTLTextureUsageShaderWrite) && [t isShadow]) {
++               if (t && [t isKindOfClass:[BGMTLTexture class]] && ([t usage] == 0 || ([t usage] & MTLTextureUsageShaderWrite)) && [t isShadow]) {
 +                  if (!shadows) shadows = [NSMutableSet set];
 +                  [shadows addObject:t];
 +               }
@@ -1962,17 +2065,16 @@ index b3a614e..5e39644 100644
              for (unsigned i = 0; i < w->color_count; i++) {
                 BGMTLTexture *t = (BGMTLTexture *)w->color[i];
 +               if (!t || ![t isKindOfClass:[BGMTLTexture class]] || [t isShadow]) continue;
-                rwa_texture_flush_surface([t rwaTexture]);
--               if ([t iosurface]) {
++               rwa_texture_flush_surface([t rwaTexture]);
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
-                   if (!written) written = [NSMutableSet set];
-                   [written addObject:(id)[t iosurface]];
-                }
-             }
++                  if (!written) written = [NSMutableSet set];
++                  [written addObject:(id)[t iosurface]];
++               }
++            }
 +         } else if (w->kind == BG_WORK_DISPATCH) {
 +            for (unsigned i = 0; i < w->texture_count; i++) {
 +               BGMTLTexture *t = (BGMTLTexture *)w->textures[i];
-+               if (!t || ![t isKindOfClass:[BGMTLTexture class]] || !([t usage] & MTLTextureUsageShaderWrite) || [t isShadow]) continue;
++               if (!t || ![t isKindOfClass:[BGMTLTexture class]] || ([t usage] != 0 && !([t usage] & MTLTextureUsageShaderWrite)) || [t isShadow]) continue;
 +               rwa_texture_flush_surface([t rwaTexture]);
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
 +                  if (!written) written = [NSMutableSet set];
@@ -1982,18 +2084,19 @@ index b3a614e..5e39644 100644
 +         } else if (w->kind == BG_WORK_TEXCOPY || w->kind == BG_WORK_BUF2TEX || w->kind == BG_WORK_MIPMAPS) {
 +            BGMTLTexture *t = (BGMTLTexture *)w->dst;
 +            if (t && [t isKindOfClass:[BGMTLTexture class]] && ![t isShadow]) {
-+               rwa_texture_flush_surface([t rwaTexture]);
+                rwa_texture_flush_surface([t rwaTexture]);
+-               if ([t iosurface]) {
 +               if ([t iosurface] && ![shadow_surfs containsObject:(id)[t iosurface]]) {
-+                  if (!written) written = [NSMutableSet set];
-+                  [written addObject:(id)[t iosurface]];
-+               }
-+            }
+                   if (!written) written = [NSMutableSet set];
+                   [written addObject:(id)[t iosurface]];
+                }
+             }
 +         }
 +      }
        // A GPU write does not change an IOSurface's seed, but consumers cache by it: the ES compositor re-uploads a surface it
        // copied only when the seed moved, so a CAMetalLayer drawable (Mercury: three of them in turn) kept showing the frame it
        // held one cycle earlier and animations stepped back and forth. A write lock/unlock is the defined way to bump the seed.
-@@ -1413,6 +1887,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1413,6 +1897,11 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        }
     }
     [_presents removeAllObjects];
@@ -2005,7 +2108,7 @@ index b3a614e..5e39644 100644
     for (void (^h)(id) in _completed) h(self);
     [_completed removeAllObjects];
  }
-@@ -1468,10 +1947,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1468,10 +1957,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     _offsets[index] = offset;
     if (index + 1 > _highest) _highest = (unsigned)index + 1;
  }
@@ -2050,7 +2153,7 @@ index b3a614e..5e39644 100644
     id b = [[(BGMTLDevice *)[self device] newBufferWithBytes:bytes length:length < 16 ? 16 : length options:0] autorelease];
     if (!b) { BG_LOG("setBytes: no buffer\n"); return; }
     [_scratch addObject:b];
-@@ -1588,6 +2101,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1588,6 +2111,35 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  
  
  // ---- texture / sampler / render pipeline ----------------------------------------------------------------------------
@@ -2086,7 +2189,7 @@ index b3a614e..5e39644 100644
  @implementation BGMTLTexture
  + (void)load { ensure_protocol(self, "MTLTexture"); ensure_protocol(self, "MTLTextureImplementation"); }
  - (instancetype)initWithBGDevice:(BGMTLDevice *)device descriptor:(MTLTextureDescriptor *)d
-@@ -1602,7 +2144,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1602,7 +2154,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     self = [super init];
     if (!self) return nil;
     if (![device rwa] || !d) { [self release]; return nil; }
@@ -2096,7 +2199,7 @@ index b3a614e..5e39644 100644
     _shape.type = (unsigned)[d textureType];
     _shape.width = (unsigned)[d width];
     _shape.height = (unsigned)[d height];
-@@ -1615,16 +2158,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1615,16 +2168,110 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     if (surface) {
        _shape.usage |= 5;   /* a drawable is rendered into and may be sampled whatever CA asked for (MTLTextureUsageRenderTarget | ShaderRead) */
        /* a CAMetalLayer drawable: CoreAnimation made the IOSurface and sends the device this one message; the texture IS that memory */
@@ -2207,7 +2310,7 @@ index b3a614e..5e39644 100644
     if (!_tex) { BG_LOG("texture refused: %s\n", why); [self release]; return nil; }
     _owner = device;
     return self;
-@@ -1650,48 +2287,537 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1650,48 +2297,537 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     return t;
  }
  
@@ -2768,7 +2871,7 @@ index b3a614e..5e39644 100644
     }
     return _tex;
  }
-@@ -1732,9 +2858,20 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1732,9 +2868,20 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     unsigned o[3] = { (unsigned)r.origin.x, (unsigned)r.origin.y, (unsigned)r.origin.z };
     unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
     char why[256] = { 0 };
@@ -2789,7 +2892,7 @@ index b3a614e..5e39644 100644
  }
  - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
  {
-@@ -1748,6 +2885,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1748,6 +2895,7 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     unsigned sz[3] = { (unsigned)r.size.width, (unsigned)r.size.height, (unsigned)r.size.depth };
     char why[256] = { 0 };
     bg_lock();
@@ -2797,7 +2900,7 @@ index b3a614e..5e39644 100644
     if (rwa_texture_read(_tex, (unsigned)level, (unsigned)slice, o, sz, bytes, bpr, why, sizeof(why)) != 0) BG_LOG("getBytes: %s\n", why);
     bg_unlock();
  }
-@@ -1771,6 +2909,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1771,6 +2919,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     st.max_anisotropy = (unsigned)[d maxAnisotropy];
     st.normalized_coordinates = [d normalizedCoordinates];
     st.lod_min = [d lodMinClamp]; st.lod_max = [d lodMaxClamp];
@@ -2806,7 +2909,7 @@ index b3a614e..5e39644 100644
     char why[256] = { 0 };
     bg_lock();
     _smp = rwa_sampler_create([device rwa], &st, why, sizeof(why));
-@@ -1838,6 +2978,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1838,6 +2988,8 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        MTLRenderPassColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
        if (!a || ![a texture]) continue;
        _color[i] = [[a texture] retain];
@@ -2815,7 +2918,7 @@ index b3a614e..5e39644 100644
        _ncolor = i + 1;
        if ([a loadAction] == MTLLoadActionClear) {
           MTLClearColor c = [a clearColor];
-@@ -1855,11 +2997,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1855,11 +3007,17 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
     MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
     if (da && [da texture]) {
        _depth = [[da texture] retain];
@@ -2834,7 +2937,7 @@ index b3a614e..5e39644 100644
        if ([sa loadAction] == MTLLoadActionClear) { _clear_stencil_v = (unsigned)[sa clearStencil]; _clear_stencil_pending = YES; }
     }
     // The pass's clears happen HERE, at the start of the pass, as one piece of work of their own -- not inside the first draw. A pass that
-@@ -1868,7 +3016,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1868,7 +3026,12 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BGWork *w = [[[BGWork alloc] init] autorelease];
        w->kind = BG_WORK_CLEAR;
        w->color_count = _ncolor;
@@ -2848,7 +2951,7 @@ index b3a614e..5e39644 100644
        w->clear_mask = _clear_mask;
        memcpy(w->clear_vals, _clear_vals, sizeof(_clear_vals));
        w->depth = [_depth retain];
-@@ -1897,19 +3050,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1897,19 +3060,44 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
  - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)l atIndex:(NSUInteger)i
  {
     BG_TRACE("setVertexBytes length %lu index %lu\n", (unsigned long)l, (unsigned long)i);
@@ -2893,7 +2996,7 @@ index b3a614e..5e39644 100644
     _range[0] = (float)v.znear; _range[1] = (float)v.zfar; _have_range = YES;
  }
  - (void)setDepthStencilState:(id)state { BG_TRACE("setDepthStencilState %p\n", state); [_depth_state release]; _depth_state = [state retain]; }
-@@ -1951,8 +3129,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1951,8 +3139,152 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
                  f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
        }
     }
@@ -3046,7 +3149,7 @@ index b3a614e..5e39644 100644
     w->render = [_pipeline retain];
     w->vcount = _vhigh > _fhigh ? _vhigh : _fhigh;
     w->count = _fhigh;
-@@ -1973,13 +3295,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
+@@ -1973,13 +3305,19 @@ bg_perf_note(uint64_t t_begin, uint64_t t_flushed, uint64_t t_waited, unsigned n
        BG_LOG("draw: texture slot %u was not bound; a zero texture stands in\n", idx);
     }
     w->color_count = _ncolor;

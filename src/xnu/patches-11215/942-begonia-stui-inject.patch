@@ -1,0 +1,93 @@
+# begonia 968d: inject tiny pure-ObjC /usr/lib/libbgstui.dylib into arm64e .app/ executables
+# before main() so SystemStatusUI picks STUIStatusBarVisualProvider_Split1080_Wide instead of
+# caching STUIStatusBarVisualProvider_Fallback (red "rdar:45025538"). Fail-safe when dylib absent
+# or begonianostui=1 is passed. Applied as sweet-z-942 after 940.
+
+diff --git a/bsd/dev/begonia_autotest.c b/bsd/dev/begonia_autotest.c
+--- a/bsd/dev/begonia_autotest.c
++++ b/bsd/dev/begonia_autotest.c
+@@ -162,5 +162,33 @@ begonia_autotest_init(void)
+ 	} else {
+ 		printf("BEGONIA AUTOTEST: kernel_thread_start failed\n");
+ 	}
+ }
++
++bool begonia_stui_lib_present(void);
++
++bool
++begonia_stui_lib_present(void)
++{
++	static int state = -1; /* -1=untested, 0=off/missing, 1=present */
++	if (state >= 0) {
++		return state == 1;
++	}
++	if (rootvnode == NULLVP) {
++		return false;
++	}
++	uint32_t nostui = 0;
++	if (PE_parse_boot_argn("begonianostui", &nostui, sizeof(nostui)) && nostui != 0) {
++		state = 0;
++		return false;
++	}
++	vnode_t vp = NULLVP;
++	if (vnode_lookup("/usr/lib/libbgstui.dylib", 0, &vp, vfs_context_kernel()) == 0) {
++		vnode_put(vp);
++		state = 1;
++		printf("BEGONIA STUI: /usr/lib/libbgstui.dylib active for .app/ executables\n");
++		return true;
++	}
++	state = 0;
++	return false;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6064,6 +6064,47 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern bool sweet_arm64e_enabled(void);
++		extern bool begonia_stui_lib_present(void);
++		if (sweet_arm64e_enabled() &&
++		    (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E &&
++		    imgp->ip_strings != NULL && imgp->ip_endargv != NULL) {
++			bool is_app = false;
++			for (const char *p = imgp->ip_strings; p[0] && p[1] && p[2] && p[3] && p[4]; p++) {
++				if (p[0] == '.' && p[1] == 'a' && p[2] == 'p' && p[3] == 'p' && p[4] == '/') {
++					is_app = true;
++					break;
++				}
++			}
++			if (is_app && begonia_stui_lib_present()) {
++				bool has_insert = false;
++				for (const char *ep = imgp->ip_endargv; ep < imgp->ip_strendp; ep += strlen(ep) + 1) {
++					if (strncmp(ep, "DYLD_INSERT_LIBRARIES=", 22) == 0) {
++						has_insert = true;
++						break;
++					}
++				}
++				if (!has_insert) {
++					error = exec_add_user_string(imgp,
++					    CAST_USER_ADDR_T("DYLD_INSERT_LIBRARIES=/usr/lib/libbgstui.dylib"),
++					    UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
