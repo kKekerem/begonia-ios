@@ -2264,7 +2264,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +				}
 +			}
 +		}
-+		int vs = 1, lead = 1150, bl = 0;
++		int vs = 1, lead = 1500, bl = 0;
 +		PE_parse_boot_argn("begoniavsync", &vs, sizeof(vs));
 +		PE_parse_boot_argn("begoniavslead", &lead, sizeof(lead));
 +		PE_parse_boot_argn("begoniabl", &bl, sizeof(bl));
@@ -2912,7 +2912,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	 * holding cost the compositor its buffer to draw ahead into (35 fps).
 +	 */
 +	uint64_t now = mach_absolute_time(), m;
-+	nanoseconds_to_absolutetime(200 * NSEC_PER_USEC, &m);
++	nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &m);
 +	while (fBdOldN != 0 && (fVsyncCount >= fBdOldAt[0] + 2u || (fBdOldSof[0] != 0 && now > fBdOldSof[0] + m))) {
 +		sweet_hold(fBdOld[0], false);
 +		fBdOld[0]->release();
