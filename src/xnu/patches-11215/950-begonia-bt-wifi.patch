@@ -213,7 +213,7 @@ diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,2279 @@
+@@ -0,0 +1,2313 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -1076,17 +1076,25 @@ new file mode 100644
 +		printf("BEGONIA BT: WMT %s TX failed\n", tag);
 +		return false;
 +	}
++	uint8_t expect_op = (clen >= 2u) ? cmd[1] : 0xffu;
 +	uint64_t deadline = cs_now_ns() + (uint64_t)timeout_ms * 1000000ull;
 +	uint64_t fast_until = cs_now_ns() + 50000000ull; /* 50 ms tight-poll window avoids 16B BTIF RX FIFO overrun */
 +	while (cs_now_ns() < deadline) {
 +		lck_mtx_lock(&cs_io_lock);
 +		unsigned got_b = btif_rx_drain();
-+		bool got = cs.wmt_evt_ready;
-+		if (got) {
-+			if (evt_out != NULL && elen_out != NULL) {
-+				size_t n = MIN(*elen_out, (size_t)cs.wmt_evt_len);
-+				memcpy(evt_out, cs.wmt_evt, n);
-+				*elen_out = cs.wmt_evt_len;
++		bool got = false;
++		if (cs.wmt_evt_ready) {
++			if (expect_op == 0xffu || (cs.wmt_evt_len >= 2u && cs.wmt_evt[0] == 0x02u && cs.wmt_evt[1] == expect_op)) {
++				got = true;
++				if (evt_out != NULL && elen_out != NULL) {
++					size_t n = MIN(*elen_out, (size_t)cs.wmt_evt_len);
++					memcpy(evt_out, cs.wmt_evt, n);
++					*elen_out = cs.wmt_evt_len;
++				}
++			} else {
++				printf("BEGONIA BT: WMT %s skipped unsolicited evt len=%u [%02x %02x %02x %02x %02x]\n",
++				    tag, cs.wmt_evt_len, cs.wmt_evt[0], cs.wmt_evt[1], cs.wmt_evt[2], cs.wmt_evt[3],
++				    cs.wmt_evt_len >= 5u ? cs.wmt_evt[4] : 0u);
 +			}
 +			cs.wmt_evt_ready = false;
 +		}
@@ -1565,6 +1573,14 @@ new file mode 100644
 +	printf("BEGONIA BT: RF calibration %s (elen=%zu st=%#x rx=%u crc=%u ovr=%u)\n",
 +	    cal_ok ? "OK" : "timeout", elen, (cal_ok && elen >= 5) ? evt[4] : 0xffu,
 +	    cs.stp_rx_pkts, cs.stp_crc_errs, cs.rx_overruns);
++	/* Drain any trailing second RF_CAL response packet (25 B) before WMT_FUNC_BT_ON */
++	for (unsigned d = 0; d < 25u; d++) {
++		lck_mtx_lock(&cs_io_lock);
++		(void)btif_rx_drain();
++		cs.wmt_evt_ready = false;
++		lck_mtx_unlock(&cs_io_lock);
++		cs_sleep_ms(2);
++	}
 +
 +	/* Turn off VCN33_2 (2.8V efuse rail) after calibration */
 +	pmic_rmw(MT6359_LDO_VCN33_2_OPEN, (1u << 0), 0u);
@@ -2012,6 +2028,12 @@ new file mode 100644
 +		b->ie_len = (uint16_t)ie_len;
 +		memcpy(b->ie, ies, ie_len);
 +		if (idx == cs.nbss) {
++			if (cs.nbss < 16u) {
++				printf("BEGONIA WIFI: BSS[%u] ch=%u rssi=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%.*s\"\n",
++				    cs.nbss, ch, (int)rssi,
++				    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5],
++				    (int)b->ssid_len, (const char *)b->ssid);
++			}
 +			cs.nbss++;
 +		}
 +	}
@@ -2100,6 +2122,14 @@ new file mode 100644
 +					off += 24u;
 +				}
 +				off += hdr_pad;
++				static unsigned rx0_logged;
++				if (rx0_logged < 12u) {
++					rx0_logged++;
++					printf("BEGONIA WIFI: RX0#%u len=%u grp=%#x ch=%u off=%zu b=%02x %02x %02x %02x\n",
++					    rx0_logged, rlen, grp, hw_ch, off,
++					    off < rlen ? tmp[off] : 0u, off + 1u < rlen ? tmp[off + 1u] : 0u,
++					    off + 2u < rlen ? tmp[off + 2u] : 0u, off + 3u < rlen ? tmp[off + 3u] : 0u);
++				}
 +				if (off + 38u <= rlen) {
 +					if (tmp[off] == 0x80u || tmp[off] == 0x50u) {
 +						connac_record_beacon(tmp + off, rlen - off, hw_ch, rssi);
@@ -2348,6 +2378,10 @@ new file mode 100644
 +		bool flt_ok = wpdma_send_wifi_cmd(0x0Au, 1u, &rx_flt, sizeof(rx_flt));
 +		printf("BEGONIA WIFI: CONNAC runtime ready (cap_tx=%d pwr_tx=%d flt_tx=%d)\n",
 +		    cap_ok ? 1 : 0, pwr_ok ? 1 : 0, flt_ok ? 1 : 0);
++		/* Kick an immediate boot scan so Settings -> Wi-Fi and boot logs see live APs right away */
++		lck_mtx_lock(&cs_wlan_lock);
++		cs.wifi_scan_pending = true;
++		lck_mtx_unlock(&cs_wlan_lock);
 +	}
 +}
 +
