@@ -178,15 +178,16 @@ diff --git a/bsd/dev/sweet_wlan.h b/bsd/dev/sweet_wlan.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,67 @@
 +/*
-+ * Shared interface between the iOS-facing Wi-Fi stand-in (bsd/dev/sweet_80211.c)
++ * Shared interface between the iOS-facing Wi-Fi driver (bsd/dev/sweet_80211.c)
 + * and the hardware WLAN backend (bsd/dev/begonia_consys.c on MT6785).
 + */
 +#ifndef _SWEET_WLAN_H_
 +#define _SWEET_WLAN_H_
 +
 +#include <stdint.h>
++#include <sys/types.h>
 +
 +#define SWEET_WLAN_IE_MAX       1024u
 +
@@ -203,17 +204,53 @@ new file mode 100644
 +	uint8_t  ie[SWEET_WLAN_IE_MAX]; /* information elements starting at SSID */
 +};
 +
++struct sweet_wlan_assoc_req {
++	uint8_t  bssid[6];
++	uint8_t  mac[6];                /* own STA MAC address */
++	uint16_t mhz;
++	uint16_t beacon_int;
++	uint16_t cap;
++	uint16_t auth_lower;            /* 1=OPEN, 2=SHARED */
++	uint16_t auth_upper;            /* bitmask: 0=NONE, 1<<1=WPA_PSK, 1<<3=WPA2_PSK */
++	uint8_t  ssid_len;
++	uint8_t  ssid[32];
++	uint16_t rsn_ie_len;
++	uint8_t  rsn_ie[260];
++};
++
++struct sweet_wlan_key_req {
++	uint8_t  add;                   /* 1=add, 0=remove */
++	uint8_t  pairwise;              /* 1=PTK (unicast), 0=GTK (group) */
++	uint8_t  cipher;                /* apple80211_cipher_type: 1=WEP40, 2=WEP104, 3=TKIP, 5=AES_CCM */
++	uint8_t  key_idx;
++	uint8_t  key_len;
++	uint8_t  rsc_len;
++	uint8_t  peer[6];
++	uint8_t  key[32];
++	uint8_t  rsc[16];
++};
++
 +int  begonia_wlan_scan_request(void);
 +int  begonia_wlan_bss_get(unsigned i, struct sweet_wlan_bss *out);
 +bool begonia_wlan_is_ready(void);
++int  begonia_wlan_associate(const struct sweet_wlan_assoc_req *req);
++int  begonia_wlan_disassociate(void);
++int  begonia_wlan_set_key(const struct sweet_wlan_key_req *req);
++int  begonia_wlan_tx_eth(const uint8_t *frame, size_t len);
++
++/* Callbacks into bsd/dev/sweet_80211.c */
 +void sweet80211_scan_done(void);
++void sweet80211_assoc_result(int status, const uint8_t bssid[6], uint16_t mhz,
++    const uint8_t *assoc_resp_ies, size_t assoc_resp_ie_len);
++void sweet80211_deauth_ind(uint16_t reason);
++void sweet80211_rx_eth(const uint8_t *frame, size_t len);
 +
 +#endif /* _SWEET_WLAN_H_ */
 diff --git a/bsd/dev/begonia_consys.c b/bsd/dev/begonia_consys.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/begonia_consys.c
-@@ -0,0 +1,2356 @@
+@@ -0,0 +1,3489 @@
 +/*
 + * MediaTek MT6785 (begonia / Redmi Note 8 Pro) CONNSYS soc1_0 driver for XNU-11215:
 + *   - Power rails (MT6359 VCN18, VCN33_1, VCN33_2, DCXO XO_WCN clock buffer)
@@ -412,6 +449,8 @@ new file mode 100644
 +static LCK_GRP_DECLARE(cs_grp, "begonia_consys");
 +static LCK_MTX_DECLARE(cs_io_lock, &cs_grp);
 +static LCK_MTX_DECLARE(cs_wlan_lock, &cs_grp);
++static LCK_MTX_DECLARE(cs_tx15_lock, &cs_grp);
++static LCK_MTX_DECLARE(cs_tx0_lock, &cs_grp);
 +
 +static struct {
 +	bool        started;
@@ -443,9 +482,10 @@ new file mode 100644
 +	vm_offset_t emi_kva;
 +	uint64_t    emi_pa;
 +
-+	/* CONNAC Wi-Fi WPDMA rings & scan runtime */
++	/* CONNAC Wi-Fi WPDMA rings & scan/STA runtime */
 +	vm_offset_t wifi_dma_kva;
 +	uint64_t    wifi_dma_pa;
++	uint32_t    tx0_idx;
 +	uint32_t    tx15_idx;
 +	uint32_t    rx0_idx;
 +	uint32_t    rx1_idx;
@@ -455,6 +495,25 @@ new file mode 100644
 +	uint64_t    wifi_scan_deadline_ns;
 +	uint32_t    wifi_rx_beacons;
 +	uint32_t    wifi_rx_evts;
++	uint32_t    wifi_rx_data_pkts;
++	uint32_t    wifi_tx_data_pkts;
++	uint32_t    wifi_rx_msdu_rpts;
++
++	/* CONNAC STA association & security state */
++	uint8_t     sta_state;              /* 0=IDLE, 1=WAIT_CH, 2=WAIT_AUTH, 3=WAIT_ASSOC, 4=CONNECTED */
++	bool        sta_assoc_pending;
++	bool        sta_disassoc_pending;
++	bool        sta_bss_active;
++	bool        sta_ch_granted;
++	bool        sta_ch_active;
++	bool        wlan_ptk_ready;
++	bool        wlan_gtk_ready;
++	uint8_t     sta_ch_token;
++	uint8_t     sta_retries;
++	uint16_t    sta_aid;
++	uint16_t    sta_seq;
++	uint64_t    sta_deadline_ns;
++	struct sweet_wlan_assoc_req sta_req;
 +
 +	/* STP state */
 +	bool        stp_fullset;
@@ -1747,23 +1806,63 @@ new file mode 100644
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Phase 4: MT6785 CONNAC Wi-Fi WFSYS bring-up + WPDMA + FWDL + Scan  */
++/* Phase 4: MT6785 CONNAC Wi-Fi WFSYS bring-up + STA + WPA2 + Data    */
 +/* ------------------------------------------------------------------ */
 +
-+#define WIFI_DMA_MAP_SIZE       0x40000u        /* 256 KiB inside 3 MiB wifi-reserve-memory */
++#define WIFI_DMA_MAP_SIZE       0x80000u        /* 512 KiB inside 3 MiB wifi-reserve-memory */
 +#define WIFI_TX3_RING_OFF       0x00000u        /* 4 descs (64 B): FWDL / INIT CMD */
-+#define WIFI_TX15_RING_OFF      0x00100u        /* 16 descs (256 B): normal WIFI_CMD */
-+#define WIFI_RX1_RING_OFF       0x00200u        /* 16 descs (256 B): EVT ring */
-+#define WIFI_RX0_RING_OFF       0x00400u        /* 32 descs (512 B): DATA / MGMT ring */
++#define WIFI_TX15_RING_OFF      0x00100u        /* 16 descs (256 B): WIFI_CMD + MGMT + EAPOL */
++#define WIFI_RX1_RING_OFF       0x00200u        /* 16 descs (256 B): EVT + RX MGMT/EAPOL */
++#define WIFI_RX0_RING_OFF       0x00400u        /* 32 descs (512 B): RX DATA / MGMT */
++#define WIFI_TX0_RING_OFF       0x00600u        /* 64 descs (1024 B): TX DATA (cut-through) */
 +#define WIFI_TX3_BUF_OFF        0x01000u        /* 4 KiB FWDL staging buffer */
-+#define WIFI_TX15_BUF_OFF       0x02000u        /* 16 * 2 KiB CMD buffers (0x02000..0x09FFF) */
-+#define WIFI_RX1_BUF_OFF        0x0A000u        /* 16 * 2 KiB EVT buffers (0x0A000..0x11FFF) */
++#define WIFI_TX15_BUF_OFF       0x02000u        /* 16 * 2 KiB CMD/MGMT/EAPOL buffers (0x02000..0x09FFF) */
++#define WIFI_RX1_BUF_OFF        0x0A000u        /* 16 * 2 KiB EVT/MGMT buffers (0x0A000..0x11FFF) */
 +#define WIFI_RX0_BUF_OFF        0x12000u        /* 32 * 2 KiB DATA/MGMT buffers (0x12000..0x21FFF) */
++#define WIFI_TX0_BUF_OFF        0x22000u        /* 64 * 2 KiB DATA buffers (0x22000..0x41FFF) */
 +#define WIFI_TX3_RING_CNT       4u
 +#define WIFI_TX15_RING_CNT      16u
 +#define WIFI_RX1_RING_CNT       16u
 +#define WIFI_RX0_RING_CNT       32u
++#define WIFI_TX0_RING_CNT       64u
 +#define WIFI_SLOT_BUF_SIZE      2048u
++
++/* WTBL indices: 1 = AP unicast (PTK), 2 = BSS 0 BMC (GTK) */
++#define CONNAC_WLAN_IDX_AP      1u
++#define CONNAC_WLAN_IDX_BMC     2u
++
++/* STA FSM states */
++#define CONNAC_STA_IDLE         0u
++#define CONNAC_STA_WAIT_CH      1u
++#define CONNAC_STA_WAIT_AUTH    2u
++#define CONNAC_STA_WAIT_ASSOC   3u
++#define CONNAC_STA_CONNECTED    4u
++
++/* CONNAC FW CMD IDs (wsys_cmd_handler_fw.h) */
++#define CONNAC_CMD_BASIC_CONFIG         0x02u
++#define CONNAC_CMD_SCAN_REQ_V2          0x03u
++#define CONNAC_CMD_NIC_POWER_CTRL       0x04u
++#define CONNAC_CMD_ADD_REMOVE_KEY       0x07u
++#define CONNAC_CMD_SET_RX_FILTER        0x0Au
++#define CONNAC_CMD_BSS_ACTIVATE_CTRL    0x11u
++#define CONNAC_CMD_SET_BSS_INFO         0x12u
++#define CONNAC_CMD_UPDATE_STA_RECORD    0x13u
++#define CONNAC_CMD_REMOVE_STA_RECORD    0x14u
++#define CONNAC_CMD_INDICATE_PM_CONN     0x16u
++#define CONNAC_CMD_SCAN_CANCEL          0x1Bu
++#define CONNAC_CMD_CH_PRIVILEGE         0x1Cu
++#define CONNAC_CMD_GET_NIC_CAPABILITY   0x80u
++
++/* CONNAC FW EVENT IDs */
++#define CONNAC_EVT_SCAN_DONE            0x0Du
++#define CONNAC_EVT_CH_PRIVILEGE         0x10u
++
++/* CONNAC Cipher Suite IDs (nic_rx.h) */
++#define CONNAC_CIPHER_NONE              0u
++#define CONNAC_CIPHER_WEP40             1u
++#define CONNAC_CIPHER_TKIP              2u
++#define CONNAC_CIPHER_CCMP              4u
++#define CONNAC_CIPHER_WEP104            5u
 +
 +struct connac_tailer_common {
 +	uint8_t  chip_info;
@@ -1830,6 +1929,267 @@ new file mode 100644
 +};
 +_Static_assert(sizeof(struct connac_cmd_scan_req_v2) == 1188, "CMD_SCAN_REQ_V2 ABI layout");
 +
++struct connac_cmd_basic_config {
++	uint8_t  native_80211;
++	uint8_t  assert_path;
++	uint8_t  debug_level;
++	uint8_t  rsv0;
++	uint16_t rx_csum;
++	uint16_t tx_csum;
++	uint8_t  segment_flag;
++	uint8_t  rsv1[3];
++};
++_Static_assert(sizeof(struct connac_cmd_basic_config) == 12, "CMD_BASIC_CONFIG layout");
++
++struct connac_cmd_bss_activate_ctrl {
++	uint8_t  bss_index;
++	uint8_t  active;
++	uint8_t  network_type;
++	uint8_t  own_mac_idx;
++	uint8_t  bss_mac[6];
++	uint8_t  bmc_wlan_idx;
++	uint8_t  rsv;
++};
++_Static_assert(sizeof(struct connac_cmd_bss_activate_ctrl) == 12, "CMD_BSS_ACTIVATE_CTRL layout");
++
++struct connac_cmd_set_bss_rlm_param {
++	uint8_t  bss_index;
++	uint8_t  rf_band;
++	uint8_t  primary_ch;
++	uint8_t  rf_sco;
++	uint8_t  erp_prot;
++	uint8_t  ht_prot;
++	uint8_t  gf_op;
++	uint8_t  tx_rifs;
++	uint16_t ht_op3;
++	uint16_t ht_op2;
++	uint8_t  ht_op1;
++	uint8_t  short_preamble;
++	uint8_t  short_slot;
++	uint8_t  vht_ch_width;
++	uint8_t  vht_s1;
++	uint8_t  vht_s2;
++	uint16_t vht_basic_mcs;
++	uint8_t  tx_nss;
++	uint8_t  rx_nss;
++};
++_Static_assert(sizeof(struct connac_cmd_set_bss_rlm_param) == 22, "CMD_SET_BSS_RLM_PARAM layout");
++
++struct connac_cmd_set_bss_info {
++	uint8_t  bss_index;
++	uint8_t  conn_state;            /* 0=DISCONNECTED, 1=CONNECTED */
++	uint8_t  op_mode;               /* 0=OP_MODE_INFRASTRUCTURE */
++	uint8_t  ssid_len;
++	uint8_t  ssid[32];
++	uint8_t  bssid[6];
++	uint8_t  is_qbss;
++	uint8_t  version;
++	uint16_t op_rate_set;
++	uint16_t basic_rate_set;
++	uint8_t  sta_rec_idx_ap;
++	uint8_t  pad0[1];
++	uint16_t default_fixed_rate;
++	uint8_t  non_ht_basic_phy;
++	uint8_t  auth_mode;
++	uint8_t  enc_status;
++	uint8_t  phy_type_set;
++	uint8_t  wapi_mode;
++	uint8_t  is_ap_mode;
++	uint8_t  bmc_wlan_idx;
++	uint8_t  hidden_ssid_mode;
++	uint8_t  disconnect_thresh;
++	uint8_t  iot_ap_act;
++	uint8_t  pad1[2];
++	uint32_t private_data;
++	struct connac_cmd_set_bss_rlm_param rlm;
++	uint8_t  dbdc_band;
++	uint8_t  wmm_set;
++	uint8_t  dbdc_action;
++	uint8_t  nss;
++	uint8_t  pad2[2];
++	uint8_t  he_op[3];
++	uint8_t  bss_color;
++	uint16_t he_basic_mcs;
++	uint8_t  max_bssid_ind;
++	uint8_t  mbssid_idx;
++	uint8_t  pad3[12];
++};
++_Static_assert(sizeof(struct connac_cmd_set_bss_info) == 116, "CMD_SET_BSS_INFO layout");
++
++struct connac_cmd_update_sta_record {
++	uint8_t  sta_index;
++	uint8_t  sta_type;              /* 0x41 = STA_TYPE_LEGACY_AP */
++	uint8_t  mac_addr[6];
++	uint16_t assoc_id;
++	uint16_t listen_interval;
++	uint8_t  bss_index;
++	uint8_t  desired_phy_set;
++	uint16_t desired_non_ht_rates;
++	uint16_t bss_basic_rates;
++	uint8_t  is_qos;
++	uint8_t  is_uapsd;
++	uint8_t  sta_state;             /* 1=UNAUTH, 2=AUTH, 3=ASSOC */
++	uint8_t  mcs_set;
++	uint8_t  sup_mcs32;
++	uint8_t  version;
++	uint8_t  rx_mcs_bitmask[10];
++	uint16_t rx_highest_rate;
++	uint32_t tx_rate_info;
++	uint16_t ht_cap_info;
++	uint16_t ht_ext_cap;
++	uint32_t tx_bf_cap;
++	uint8_t  ampdu_param;
++	uint8_t  asel_cap;
++	uint8_t  rcpi;
++	uint8_t  need_resp;
++	uint8_t  uapsd_ac;
++	uint8_t  uapsd_sp;
++	uint8_t  wlan_index;
++	uint8_t  bmc_wlan_index;
++	uint32_t vht_cap_info;
++	uint16_t vht_rx_mcs_map;
++	uint16_t vht_rx_highest_rate;
++	uint16_t vht_tx_mcs_map;
++	uint16_t vht_tx_highest_rate;
++	uint8_t  rts_policy;
++	uint8_t  vht_op_mode;
++	uint8_t  traffic_data_type;
++	uint8_t  tx_gf_mode;
++	uint8_t  tx_sgi_mode;
++	uint8_t  tx_stbc_mode;
++	uint16_t default_fixed_rate;
++	uint8_t  tx_ampdu;
++	uint8_t  rx_ampdu;
++	uint32_t fixed_phy_rate;
++	uint16_t max_link_speed;
++	uint16_t min_link_speed;
++	uint32_t flags;
++	uint8_t  tx_ba_size;
++	uint8_t  rx_ba_size;
++	uint8_t  ba_rsv[2];
++	uint16_t pfmu_id;
++	uint8_t  su_mu;
++	uint8_t  etxbf_cap;
++	uint8_t  sounding_phy;
++	uint8_t  ndpa_rate;
++	uint8_t  ndp_rate;
++	uint8_t  rept_poll_rate;
++	uint8_t  tx_mode;
++	uint8_t  nc;
++	uint8_t  nr;
++	uint8_t  cbw;
++	uint8_t  tot_mem_req;
++	uint8_t  mem_req_20m;
++	uint8_t  mem_rc[8];
++	uint16_t smart_ant;
++	uint8_t  se_idx;
++	uint8_t  ibf_timeout;
++	uint8_t  ibf_dbw;
++	uint8_t  ibf_ncol;
++	uint8_t  ibf_nrow;
++	uint8_t  pad1[3];
++	uint8_t  tx_amsdu_in_ampdu;
++	uint8_t  rx_amsdu_in_ampdu;
++	uint8_t  pad2[2];
++	uint32_t tx_max_amsdu_len;
++	uint8_t  pad4[32];
++};
++
++struct connac_cmd_remove_sta_record {
++	uint8_t  action_type;
++	uint8_t  sta_index;
++	uint8_t  bss_index;
++	uint8_t  rsv;
++};
++_Static_assert(sizeof(struct connac_cmd_remove_sta_record) == 4, "CMD_REMOVE_STA_RECORD layout");
++
++struct connac_cmd_indicate_pm_conn {
++	uint8_t  bss_index;
++	uint8_t  dtim_period;
++	uint16_t assoc_id;
++	uint16_t beacon_interval;
++	uint16_t atim_window;
++	uint8_t  is_uapsd;
++	uint8_t  bmp_delivery_ac;
++	uint8_t  bmp_trigger_ac;
++	uint8_t  rsv;
++};
++_Static_assert(sizeof(struct connac_cmd_indicate_pm_conn) == 12, "CMD_INDICATE_PM_BSS_CONNECTED layout");
++
++struct connac_cmd_ch_privilege {
++	uint8_t  bss_index;
++	uint8_t  token_id;
++	uint8_t  action;                /* 0=REQ, 1=ABORT */
++	uint8_t  primary_ch;
++	uint8_t  rf_sco;
++	uint8_t  rf_band;               /* 1=2.4G, 2=5G */
++	uint8_t  rf_ch_width;
++	uint8_t  rf_seg1;
++	uint8_t  rf_seg2;
++	uint8_t  req_type;              /* 0=JOIN */
++	uint8_t  dbdc_band;
++	uint8_t  rsv;
++	uint32_t max_interval_ms;
++	uint8_t  rsv2[8];
++};
++_Static_assert(sizeof(struct connac_cmd_ch_privilege) == 24, "CMD_CH_PRIVILEGE layout");
++
++struct connac_cmd_802_11_key {
++	uint8_t  add_remove;            /* 1=add, 0=remove */
++	uint8_t  tx_key;                /* 1=Tx key */
++	uint8_t  key_type;              /* 0=group, 1=pairwise */
++	uint8_t  is_authenticator;      /* 0=STA */
++	uint8_t  peer_addr[6];
++	uint8_t  bss_idx;
++	uint8_t  algorithm_id;
++	uint8_t  key_id;
++	uint8_t  key_len;
++	uint8_t  wlan_index;
++	uint8_t  mgmt_protection;
++	uint8_t  key_material[32];
++	uint8_t  key_rsc[16];
++};
++_Static_assert(sizeof(struct connac_cmd_802_11_key) == 64, "CMD_802_11_KEY layout");
++
++/* CONNAC HW_MAC_TX_DESC (32 B) + CONNAC_APPEND (32 B) */
++struct connac_hw_tx_desc {
++	uint16_t tx_byte_count;
++	uint8_t  ether_offset;
++	uint8_t  port_queue;
++	uint8_t  wlan_idx;
++	uint8_t  header_format;
++	uint8_t  header_padding;
++	uint8_t  own_mac;
++	uint8_t  type_subtype;
++	uint8_t  frag;
++	uint8_t  remaining_tx_time;
++	uint8_t  power_offset;
++	uint16_t tx_count_limit;
++	uint16_t sn;
++	uint32_t pn1;
++	uint8_t  pid;
++	uint8_t  tx_status;
++	uint16_t pn2;
++	uint16_t ant_id;
++	uint16_t fixed_rate;
++	uint16_t sw_tx_time;
++	uint16_t pse_fid;
++};
++_Static_assert(sizeof(struct connac_hw_tx_desc) == 32, "HW_MAC_TX_DESC is 32 bytes");
++
++struct connac_txd_ptr_len {
++	uint32_t ptr0;
++	uint16_t len0;
++	uint16_t len1;
++	uint32_t ptr1;
++};
++
++struct connac_txd_append {
++	uint16_t                  msdu_id[4];
++	struct connac_txd_ptr_len ptr_len[2];
++};
++_Static_assert(sizeof(struct connac_txd_append) == 32, "CONNAC_APPEND is 32 bytes");
++
 +static inline void
 +wpdma_desc_write(vm_offset_t ring_kva, uint32_t idx, uint64_t buf_pa, uint32_t word1)
 +{
@@ -1860,7 +2220,6 @@ new file mode 100644
 +	}
 +	uint8_t hdr[64];
 +	bzero(hdr, sizeof(hdr));
-+	/* 32-byte INIT_HIF_TX_HEADER_PENDING_FOR_HW_32BYTES (offset 0..31) */
 +	hdr[0] = (uint8_t)(pkt_total & 0xffu);
 +	hdr[1] = (uint8_t)((pkt_total >> 8) & 0xffu);
 +	if (cid == 0u) {
@@ -1872,7 +2231,6 @@ new file mode 100644
 +		hdr[5] = 0xA0u;                 /* INIT_CMD_PACKET_TYPE_ID */
 +		hdr[7] = 0x02u;                 /* INIT_PKT_FT_CMD */
 +	}
-+	/* 32-byte INIT_HIF_TX_HEADER (offset 32..63; payload starts at +64) */
 +	uint16_t sub_len = (uint16_t)(pkt_total - 32u);
 +	hdr[32] = (uint8_t)(sub_len & 0xffu);
 +	hdr[33] = (uint8_t)((sub_len >> 8) & 0xffu);
@@ -1888,7 +2246,7 @@ new file mode 100644
 +	uint32_t ti = *tx_idx;
 +	uint64_t tx_pa = cs.wifi_dma_pa + WIFI_TX3_BUF_OFF;
 +	wpdma_desc_write(cs.wifi_dma_kva + WIFI_TX3_RING_OFF, ti, tx_pa,
-+	    ((uint32_t)pkt_total << 16) | (1u << 30)); /* LastSec0=1, DDONE=0 */
++	    ((uint32_t)pkt_total << 16) | (1u << 30));
 +
 +	uint32_t next_ti = (ti + 1u) % WIFI_TX3_RING_CNT;
 +	*tx_idx = next_ti;
@@ -1921,12 +2279,51 @@ new file mode 100644
 +	return tx_done && rx_done;
 +}
 +
++/* Thread-safe inline submit on TX Ring 15 (used for WIFI_CMD, 802.11 Mgmt, and EAPOL) */
++static bool
++wpdma_send_tx15_raw(const void *hdr, size_t hlen, const void *payload, size_t plen, bool wait_done)
++{
++	size_t pkt_total = hlen + plen;
++	if (cs.wifi_dma_kva == 0 || pkt_total == 0 || pkt_total > WIFI_SLOT_BUF_SIZE) {
++		return false;
++	}
++	lck_mtx_lock(&cs_tx15_lock);
++	uint32_t ti = cs.tx15_idx;
++	vm_offset_t tbuf_kva = cs.wifi_dma_kva + WIFI_TX15_BUF_OFF + (size_t)ti * WIFI_SLOT_BUF_SIZE;
++	uint64_t tbuf_pa = cs.wifi_dma_pa + WIFI_TX15_BUF_OFF + (uint64_t)ti * WIFI_SLOT_BUF_SIZE;
++	if (hlen > 0 && hdr != NULL) {
++		cs_mmio_toio(tbuf_kva, hdr, hlen);
++	}
++	if (plen > 0 && payload != NULL) {
++		cs_mmio_toio(tbuf_kva + hlen, payload, plen);
++	}
++	wpdma_desc_write(cs.wifi_dma_kva + WIFI_TX15_RING_OFF, ti, tbuf_pa,
++	    ((uint32_t)pkt_total << 16) | (1u << 30));
++
++	uint32_t next_ti = (ti + 1u) % WIFI_TX15_RING_CNT;
++	cs.tx15_idx = next_ti;
++	wr32(cs.pdma, WPDMA_TX_RING0 + 15u * 0x10u + 0x8u, next_ti);
++
++	bool ok = !wait_done;
++	if (wait_done) {
++		for (unsigned i = 0; i < 1500u; i++) {
++			if (wpdma_desc_word1(cs.wifi_dma_kva + WIFI_TX15_RING_OFF, ti) & (1u << 31)) {
++				ok = true;
++				break;
++			}
++			delay(100);
++		}
++	}
++	lck_mtx_unlock(&cs_tx15_lock);
++	return ok;
++}
++
 +/* Send normal CONNAC WIFI_CMD on TX Ring 15 (64-byte struct WIFI_CMD header + payload) */
 +static bool
 +wpdma_send_wifi_cmd(uint8_t cid, uint8_t set_query, const void *payload, size_t plen)
 +{
 +	size_t pkt_total = 64u + plen;
-+	if (cs.wifi_dma_kva == 0 || pkt_total > WIFI_SLOT_BUF_SIZE) {
++	if (pkt_total > WIFI_SLOT_BUF_SIZE) {
 +		return false;
 +	}
 +	uint8_t hdr[64];
@@ -1944,28 +2341,104 @@ new file mode 100644
 +	hdr[38] = set_query;
 +	hdr[39] = ++cs.wifi_cmd_seq;
 +	hdr[42] = 0x03u;                /* S2D_INDEX_CMD_H2N_H2C */
++	return wpdma_send_tx15_raw(hdr, sizeof(hdr), payload, plen, true);
++}
 +
-+	uint32_t ti = cs.tx15_idx;
-+	vm_offset_t tbuf_kva = cs.wifi_dma_kva + WIFI_TX15_BUF_OFF + (size_t)ti * WIFI_SLOT_BUF_SIZE;
-+	uint64_t tbuf_pa = cs.wifi_dma_pa + WIFI_TX15_BUF_OFF + (uint64_t)ti * WIFI_SLOT_BUF_SIZE;
-+	cs_mmio_toio(tbuf_kva, hdr, sizeof(hdr));
-+	if (plen > 0 && payload != NULL) {
-+		cs_mmio_toio(tbuf_kva + sizeof(hdr), payload, plen);
++/* Send 802.11 Management frame on TX Ring 15 (TC4: PORT_INDEX_MCU / MCU_Q1_INDEX, inline TXD + frame) */
++static bool
++wpdma_send_mgmt_frame(const uint8_t *frame, size_t flen, uint8_t wlan_idx)
++{
++	if (frame == NULL || flen < 24u || 32u + flen > WIFI_SLOT_BUF_SIZE) {
++		return false;
 +	}
-+	wpdma_desc_write(cs.wifi_dma_kva + WIFI_TX15_RING_OFF, ti, tbuf_pa,
-+	    ((uint32_t)pkt_total << 16) | (1u << 30));
++	struct connac_hw_tx_desc txd;
++	bzero(&txd, sizeof(txd));
++	txd.tx_byte_count = (uint16_t)(32u + flen);
++	txd.ether_offset = 12u;                                 /* 24-byte 802.11 hdr >> 1 */
++	txd.port_queue = (uint8_t)((1u << 7) | (1u << 2));      /* PORT_INDEX_MCU | MCU_Q1_INDEX */
++	txd.wlan_idx = wlan_idx;
++	txd.header_format = (uint8_t)((2u << 5) | 12u | 0x80u); /* 802.11 normal | 12 words | LONG */
++	txd.header_padding = 0u;
++	txd.own_mac = (uint8_t)((0u << 2) | 2u);                /* own_mac=0 | TXD_PKT_FORMAT_COMMAND */
++	uint8_t fc0 = frame[0];
++	uint8_t ftype = (uint8_t)((fc0 >> 2) & 0x3u);
++	uint8_t fsub = (uint8_t)((fc0 >> 4) & 0xFu);
++	txd.type_subtype = (uint8_t)((ftype << 4) | fsub);
++	txd.remaining_tx_time = 128u;
++	txd.power_offset = (uint8_t)(1u << 5);                  /* TX_DESC_BA_DISABLE */
++	txd.tx_count_limit = (uint16_t)(15u << 11);             /* TX_DESC_REMAINING_TX_COUNT = 15 */
++	return wpdma_send_tx15_raw(&txd, sizeof(txd), frame, flen, true);
++}
 +
-+	uint32_t next_ti = (ti + 1u) % WIFI_TX15_RING_CNT;
-+	cs.tx15_idx = next_ti;
-+	wr32(cs.pdma, WPDMA_TX_RING0 + 15u * 0x10u + 0x8u, next_ti);
-+
-+	for (unsigned i = 0; i < 150u; i++) {
-+		if (wpdma_desc_word1(cs.wifi_dma_kva + WIFI_TX15_RING_OFF, ti) & (1u << 31)) {
-+			return true;
-+		}
-+		cs_sleep_ms(1);
++/* Send 802.3 EAPOL security frame on TX Ring 15 (TC4: PORT_INDEX_MCU / MCU_Q1_INDEX) */
++static bool
++wpdma_send_eapol_eth(const uint8_t *eth, size_t flen, bool prot)
++{
++	if (eth == NULL || flen < 14u || 32u + flen > WIFI_SLOT_BUF_SIZE) {
++		return false;
 +	}
-+	return false;
++	struct connac_hw_tx_desc txd;
++	bzero(&txd, sizeof(txd));
++	txd.tx_byte_count = (uint16_t)(32u + flen);
++	txd.ether_offset = 6u;                                  /* (14 - 2) >> 1 */
++	txd.port_queue = (uint8_t)((1u << 7) | (1u << 2));      /* PORT_INDEX_MCU | MCU_Q1_INDEX */
++	txd.wlan_idx = CONNAC_WLAN_IDX_AP;
++	txd.header_format = (uint8_t)((0u << 5) | 0x10u | 0x80u); /* NON_802_11 | ETH_II | LONG */
++	txd.header_padding = 0u;
++	txd.own_mac = (uint8_t)((0u << 2) | 2u);                /* own_mac=0 | TXD_PKT_FORMAT_COMMAND */
++	txd.remaining_tx_time = 128u;
++	txd.power_offset = (uint8_t)(1u << 5);                  /* TX_DESC_BA_DISABLE */
++	txd.tx_count_limit = (uint16_t)((15u << 11) | (prot ? 0x0002u : 0u));
++	return wpdma_send_tx15_raw(&txd, sizeof(txd), eth, flen, true);
++}
++
++/* Send 802.3 Ethernet II Data frame on TX Ring 0 (cut-through 32B TXD + 32B CONNAC_APPEND + payload) */
++static bool
++wpdma_send_tx0_eth(const uint8_t *eth, size_t flen, bool prot)
++{
++	if (!cs.wifi_up || cs.wifi_dma_kva == 0 || eth == NULL || flen < 14u ||
++	    64u + flen > WIFI_SLOT_BUF_SIZE) {
++		return false;
++	}
++	lck_mtx_lock(&cs_tx0_lock);
++	uint32_t ti = cs.tx0_idx;
++	vm_offset_t tbuf_kva = cs.wifi_dma_kva + WIFI_TX0_BUF_OFF + (size_t)ti * WIFI_SLOT_BUF_SIZE;
++	uint64_t tbuf_pa = cs.wifi_dma_pa + WIFI_TX0_BUF_OFF + (uint64_t)ti * WIFI_SLOT_BUF_SIZE;
++
++	struct connac_hw_tx_desc txd;
++	bzero(&txd, sizeof(txd));
++	txd.tx_byte_count = (uint16_t)(32u + flen);
++	txd.ether_offset = 6u;                                  /* (14 - 2) >> 1 */
++	txd.port_queue = 0x00u;                                 /* PORT_INDEX_LMAC | MAC_TXQ_AC0_INDEX */
++	txd.wlan_idx = CONNAC_WLAN_IDX_AP;
++	txd.header_format = (uint8_t)((0u << 5) | 0x10u | 0x80u); /* NON_802_11 | ETH_II | LONG */
++	txd.header_padding = 0u;                                /* TID 0 */
++	txd.own_mac = 0x00u;                                    /* own_mac=0 | TXD_PKT_FORMAT_TXD */
++	txd.remaining_tx_time = 128u;
++	txd.power_offset = (uint8_t)(1u << 5);                  /* TX_DESC_BA_DISABLE */
++	txd.tx_count_limit = (uint16_t)((15u << 11) | (prot ? 0x0002u : 0u));
++
++	struct connac_txd_append app;
++	bzero(&app, sizeof(app));
++	uint64_t pay_pa = tbuf_pa + 64u;
++	app.msdu_id[0] = (uint16_t)(((ti + 1u) & 0x7FFFu) | 0x8000u);
++	app.ptr_len[0].ptr0 = (uint32_t)(pay_pa & 0xFFFFFFFFu);
++	app.ptr_len[0].len0 = (uint16_t)((flen & 0xFFFu) |
++	    ((uint32_t)((pay_pa >> 20) & 0x7000u)) | 0x8000u);  /* TXD_LEN_ML_V2 */
++
++	cs_mmio_toio(tbuf_kva, &txd, sizeof(txd));
++	cs_mmio_toio(tbuf_kva + 32u, &app, sizeof(app));
++	cs_mmio_toio(tbuf_kva + 64u, eth, flen);
++
++	wpdma_desc_write(cs.wifi_dma_kva + WIFI_TX0_RING_OFF, ti, tbuf_pa,
++	    (64u << 16) | (1u << 30));                          /* SDLen0=64, LastSec0=1, DDONE=0 */
++
++	uint32_t next_ti = (ti + 1u) % WIFI_TX0_RING_CNT;
++	cs.tx0_idx = next_ti;
++	wr32(cs.pdma, WPDMA_TX_RING0 + 0u * 0x10u + 0x8u, next_ti);
++	cs.wifi_tx_data_pkts++;
++	lck_mtx_unlock(&cs_tx0_lock);
++	return true;
 +}
 +
 +static uint16_t
@@ -1983,6 +2456,305 @@ new file mode 100644
 +	return 2412u;
 +}
 +
++static uint8_t
++connac_mhz_to_chan(uint16_t mhz)
++{
++	if (mhz == 2484u) {
++		return 14u;
++	}
++	if (mhz >= 2412u && mhz <= 2472u) {
++		return (uint8_t)((mhz - 2407u) / 5u);
++	}
++	if (mhz >= 5000u && mhz <= 5980u) {
++		return (uint8_t)((mhz - 5000u) / 5u);
++	}
++	return 1u;
++}
++
++/* ------------------------------------------------------------------ */
++/* CONNAC STA FW command helpers & 802.11 frame builders              */
++/* ------------------------------------------------------------------ */
++
++static void
++connac_send_bss_activate(uint8_t active, const uint8_t mac[6])
++{
++	struct connac_cmd_bss_activate_ctrl c;
++	bzero(&c, sizeof(c));
++	c.bss_index = 0u;
++	c.active = active;
++	c.network_type = 0u; /* NETWORK_TYPE_AIS */
++	c.own_mac_idx = 0u;
++	if (mac != NULL) {
++		memcpy(c.bss_mac, mac, 6u);
++	}
++	c.bmc_wlan_idx = CONNAC_WLAN_IDX_BMC;
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_BSS_ACTIVATE_CTRL, 1u, &c, sizeof(c));
++	printf("BEGONIA WIFI: BSS_ACTIVATE active=%u ok=%d\n", active, ok ? 1 : 0);
++}
++
++static void
++connac_send_set_bss_info(uint8_t conn_state, const struct sweet_wlan_assoc_req *req)
++{
++	struct connac_cmd_set_bss_info c;
++	bzero(&c, sizeof(c));
++	uint8_t ch = connac_mhz_to_chan(req->mhz);
++	bool g5 = req->mhz > 4900u;
++
++	c.bss_index = 0u;
++	c.conn_state = conn_state;
++	c.op_mode = 0u; /* OP_MODE_INFRASTRUCTURE */
++	c.ssid_len = (uint8_t)MIN(req->ssid_len, 32u);
++	memcpy(c.ssid, req->ssid, c.ssid_len);
++	memcpy(c.bssid, req->bssid, 6u);
++	c.is_qbss = 1u;
++	c.op_rate_set = g5 ? 0x3FC0u : 0x3FCFu;
++	c.basic_rate_set = g5 ? 0x0540u : 0x000Fu;
++	c.sta_rec_idx_ap = 0u;
++	c.default_fixed_rate = g5 ? 0x004Bu : 0x0000u; /* 6M OFDM / 1M CCK */
++	c.non_ht_basic_phy = g5 ? 3u : 0u;            /* PHY_TYPE_OFDM / HR_DSSS */
++	c.auth_mode = (req->auth_upper != 0u || req->rsn_ie_len > 0u) ? 7u : 0u; /* WPA2PSK / OPEN */
++	c.enc_status = (req->auth_upper != 0u || req->rsn_ie_len > 0u) ? 6u : 1u; /* AES / DISABLED */
++	c.phy_type_set = g5 ? 0x18u : 0x1Bu;          /* AN / BGN */
++	c.bmc_wlan_idx = CONNAC_WLAN_IDX_BMC;
++
++	c.rlm.bss_index = 0u;
++	c.rlm.rf_band = g5 ? 2u : 1u;
++	c.rlm.primary_ch = ch;
++	c.rlm.rf_sco = 0u; /* CHNL_EXT_SCN (20 MHz) */
++	c.rlm.short_preamble = g5 ? 0u : 1u;
++	c.rlm.short_slot = 1u;
++	c.rlm.tx_nss = 1u;
++	c.rlm.rx_nss = 1u;
++
++	c.dbdc_band = 0u; /* ENUM_BAND_0 */
++	c.wmm_set = 0u;
++	c.nss = 1u;
++
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_SET_BSS_INFO, 1u, &c, sizeof(c));
++	printf("BEGONIA WIFI: SET_BSS_INFO state=%u ch=%u g5=%d ok=%d\n",
++	    conn_state, ch, g5 ? 1 : 0, ok ? 1 : 0);
++}
++
++static void
++connac_send_update_starec(uint8_t sta_state, uint16_t aid, const struct sweet_wlan_assoc_req *req)
++{
++	struct connac_cmd_update_sta_record *c = kalloc_data(sizeof(*c), Z_WAITOK | Z_ZERO);
++	if (c == NULL) {
++		return;
++	}
++	bool g5 = req->mhz > 4900u;
++	c->sta_index = 0u;
++	c->sta_type = 0x41u; /* STA_TYPE_LEGACY_AP = BIT(0) | BIT(6) */
++	memcpy(c->mac_addr, req->bssid, 6u);
++	c->assoc_id = aid;
++	c->listen_interval = 10u;
++	c->bss_index = 0u;
++	c->desired_phy_set = g5 ? 0x18u : 0x1Bu;
++	c->desired_non_ht_rates = g5 ? 0x3FC0u : 0x3FCFu;
++	c->bss_basic_rates = g5 ? 0x0540u : 0x000Fu;
++	c->is_qos = 1u;
++	c->sta_state = sta_state;
++	c->mcs_set = 0xFFu;
++	c->rx_mcs_bitmask[0] = 0xFFu; /* 1x1 MCS 0..7 */
++	c->ht_cap_info = 0x002Cu;     /* 20MHz, SGI20, SMPS disabled */
++	c->ampdu_param = 0x03u;
++	c->wlan_index = CONNAC_WLAN_IDX_AP;
++	c->bmc_wlan_index = CONNAC_WLAN_IDX_BMC;
++	c->default_fixed_rate = g5 ? 0x004Bu : 0x0000u;
++	c->pfmu_id = 0xFFFFu;
++
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_UPDATE_STA_RECORD, 1u, c, sizeof(*c));
++	kfree_data(c, sizeof(*c));
++	printf("BEGONIA WIFI: UPDATE_STAREC state=%u aid=%u ok=%d\n", sta_state, aid, ok ? 1 : 0);
++}
++
++static void
++connac_send_remove_starec(void)
++{
++	struct connac_cmd_remove_sta_record c;
++	bzero(&c, sizeof(c));
++	c.action_type = 0u;
++	c.sta_index = 0u;
++	c.bss_index = 0u;
++	(void)wpdma_send_wifi_cmd(CONNAC_CMD_REMOVE_STA_RECORD, 1u, &c, sizeof(c));
++}
++
++static void
++connac_send_ch_privilege(uint8_t action, uint16_t mhz)
++{
++	struct connac_cmd_ch_privilege c;
++	bzero(&c, sizeof(c));
++	uint8_t ch = connac_mhz_to_chan(mhz);
++	bool g5 = mhz > 4900u;
++	c.bss_index = 0u;
++	if (action == 0u) {
++		cs.sta_ch_token++;
++	}
++	c.token_id = cs.sta_ch_token;
++	c.action = action; /* 0=REQ, 1=ABORT */
++	c.primary_ch = ch;
++	c.rf_sco = 0u;
++	c.rf_band = g5 ? 2u : 1u;
++	c.req_type = 0u;   /* CH_REQ_TYPE_JOIN */
++	c.dbdc_band = 0u;
++	c.max_interval_ms = 5000u;
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_CH_PRIVILEGE, 1u, &c, sizeof(c));
++	cs.sta_ch_active = (action == 0u) && ok;
++	printf("BEGONIA WIFI: CH_PRIVILEGE action=%u ch=%u tok=%u ok=%d\n",
++	    action, ch, c.token_id, ok ? 1 : 0);
++}
++
++static void
++connac_send_pm_connected(uint16_t aid, uint16_t beacon_int)
++{
++	struct connac_cmd_indicate_pm_conn c;
++	bzero(&c, sizeof(c));
++	c.bss_index = 0u;
++	c.dtim_period = 1u;
++	c.assoc_id = aid;
++	c.beacon_interval = beacon_int ? beacon_int : 100u;
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_INDICATE_PM_CONN, 1u, &c, sizeof(c));
++	printf("BEGONIA WIFI: PM_BSS_CONNECTED aid=%u ok=%d\n", aid, ok ? 1 : 0);
++}
++
++static void
++connac_tx_auth_req(void)
++{
++	uint8_t f[30];
++	bzero(f, sizeof(f));
++	f[0] = 0xB0u; /* Mgmt / Auth */
++	f[1] = 0x00u;
++	memcpy(f + 4u, cs.sta_req.bssid, 6u);
++	memcpy(f + 10u, cs.sta_req.mac, 6u);
++	memcpy(f + 16u, cs.sta_req.bssid, 6u);
++	uint16_t seq = (uint16_t)((cs.sta_seq++ & 0x0FFFu) << 4);
++	f[22] = (uint8_t)(seq & 0xFFu);
++	f[23] = (uint8_t)(seq >> 8);
++	f[24] = 0x00u; f[25] = 0x00u; /* Open System */
++	f[26] = 0x01u; f[27] = 0x00u; /* Auth seq 1 */
++	f[28] = 0x00u; f[29] = 0x00u; /* Status 0 */
++	bool ok = wpdma_send_mgmt_frame(f, sizeof(f), CONNAC_WLAN_IDX_AP);
++	printf("BEGONIA WIFI: TX AuthReq -> %02x:%02x:%02x:%02x:%02x:%02x ok=%d\n",
++	    cs.sta_req.bssid[0], cs.sta_req.bssid[1], cs.sta_req.bssid[2],
++	    cs.sta_req.bssid[3], cs.sta_req.bssid[4], cs.sta_req.bssid[5], ok ? 1 : 0);
++}
++
++static void
++connac_tx_assoc_req(void)
++{
++	static const uint8_t rates_2g[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
++	static const uint8_t erates_2g[] = { 0x30, 0x48, 0x60, 0x6c };
++	static const uint8_t rates_5g[] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
++	static const uint8_t ht_cap[26] = {
++		0x2c, 0x00, /* HT Cap Info: 20MHz, SGI20, SMPS disabled */
++		0x03,       /* A-MPDU params */
++		0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* MCS 0..7 */
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	};
++	static const uint8_t wmm_ie[7] = { 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
++	static const uint8_t default_rsn[22] = {
++		0x30, 0x14, 0x01, 0x00,
++		0x00, 0x0f, 0xac, 0x04, /* group: CCMP */
++		0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, /* pairwise: CCMP */
++		0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, /* AKM: PSK */
++		0x00, 0x00,
++	};
++
++	uint8_t f[512];
++	bzero(f, sizeof(f));
++	size_t o = 0;
++	bool g5 = cs.sta_req.mhz > 4900u;
++	bool sec = (cs.sta_req.auth_upper != 0u || cs.sta_req.rsn_ie_len > 0u || (cs.sta_req.cap & 0x0010u) != 0u);
++
++	f[0] = 0x00u; /* Mgmt / Assoc Req */
++	f[1] = 0x00u;
++	memcpy(f + 4u, cs.sta_req.bssid, 6u);
++	memcpy(f + 10u, cs.sta_req.mac, 6u);
++	memcpy(f + 16u, cs.sta_req.bssid, 6u);
++	uint16_t seq = (uint16_t)((cs.sta_seq++ & 0x0FFFu) << 4);
++	f[22] = (uint8_t)(seq & 0xFFu);
++	f[23] = (uint8_t)(seq >> 8);
++	uint16_t cap = (uint16_t)(0x0001u | (g5 ? 0x0000u : 0x0420u) | (sec ? 0x0010u : 0x0000u));
++	f[24] = (uint8_t)(cap & 0xFFu);
++	f[25] = (uint8_t)(cap >> 8);
++	f[26] = 0x0Au; f[27] = 0x00u; /* Listen Interval = 10 */
++	o = 28u;
++
++	/* SSID IE */
++	uint8_t slen = (uint8_t)MIN(cs.sta_req.ssid_len, 32u);
++	f[o++] = 0u;
++	f[o++] = slen;
++	memcpy(f + o, cs.sta_req.ssid, slen);
++	o += slen;
++
++	/* Supported Rates (+ Extended for 2.4 GHz) */
++	if (g5) {
++		f[o++] = 1u; f[o++] = sizeof(rates_5g);
++		memcpy(f + o, rates_5g, sizeof(rates_5g)); o += sizeof(rates_5g);
++	} else {
++		f[o++] = 1u; f[o++] = sizeof(rates_2g);
++		memcpy(f + o, rates_2g, sizeof(rates_2g)); o += sizeof(rates_2g);
++		f[o++] = 50u; f[o++] = sizeof(erates_2g);
++		memcpy(f + o, erates_2g, sizeof(erates_2g)); o += sizeof(erates_2g);
++	}
++
++	/* HT Capabilities */
++	f[o++] = 45u; f[o++] = sizeof(ht_cap);
++	memcpy(f + o, ht_cap, sizeof(ht_cap)); o += sizeof(ht_cap);
++
++	/* WMM Info */
++	f[o++] = 221u; f[o++] = sizeof(wmm_ie);
++	memcpy(f + o, wmm_ie, sizeof(wmm_ie)); o += sizeof(wmm_ie);
++
++	/* RSN / WPA IE */
++	if (cs.sta_req.rsn_ie_len >= 2u && o + cs.sta_req.rsn_ie_len <= sizeof(f)) {
++		uint16_t rlen = cs.sta_req.rsn_ie_len;
++		if ((cs.sta_req.rsn_ie[0] == 48u || cs.sta_req.rsn_ie[0] == 221u) &&
++		    (size_t)cs.sta_req.rsn_ie[1] + 2u <= rlen) {
++			rlen = (uint16_t)(cs.sta_req.rsn_ie[1] + 2u);
++		}
++		memcpy(f + o, cs.sta_req.rsn_ie, rlen);
++		o += rlen;
++	} else if (sec && o + sizeof(default_rsn) <= sizeof(f)) {
++		memcpy(f + o, default_rsn, sizeof(default_rsn));
++		o += sizeof(default_rsn);
++	}
++
++	bool ok = wpdma_send_mgmt_frame(f, o, CONNAC_WLAN_IDX_AP);
++	printf("BEGONIA WIFI: TX AssocReq ssid=\"%.*s\" len=%zu sec=%d ok=%d\n",
++	    (int)slen, (const char *)cs.sta_req.ssid, o, sec ? 1 : 0, ok ? 1 : 0);
++}
++
++static void
++connac_sta_teardown(bool send_deauth)
++{
++	if (send_deauth && cs.sta_bss_active) {
++		uint8_t f[26];
++		bzero(f, sizeof(f));
++		f[0] = 0xC0u; /* Deauth */
++		memcpy(f + 4u, cs.sta_req.bssid, 6u);
++		memcpy(f + 10u, cs.sta_req.mac, 6u);
++		memcpy(f + 16u, cs.sta_req.bssid, 6u);
++		f[24] = 3u; /* Reason: STA leaving */
++		(void)wpdma_send_mgmt_frame(f, sizeof(f), CONNAC_WLAN_IDX_AP);
++	}
++	if (cs.sta_ch_active) {
++		connac_send_ch_privilege(1u, cs.sta_req.mhz);
++	}
++	if (cs.sta_bss_active) {
++		connac_send_remove_starec();
++		connac_send_set_bss_info(0u, &cs.sta_req);
++		connac_send_bss_activate(0u, cs.sta_req.mac);
++		cs.sta_bss_active = false;
++	}
++	cs.sta_state = CONNAC_STA_IDLE;
++	cs.sta_ch_granted = false;
++	cs.wlan_ptk_ready = false;
++	cs.wlan_gtk_ready = false;
++	cs.sta_aid = 0u;
++}
++
 +static void
 +connac_record_beacon(const uint8_t *f, size_t flen, uint8_t hw_ch, int8_t rssi)
 +{
@@ -1991,7 +2763,7 @@ new file mode 100644
 +	}
 +	uint8_t fc0 = f[0];
 +	if (fc0 != 0x80u && fc0 != 0x50u) {
-+		return; /* only 802.11 Beacon (0x80) and Probe Response (0x50) */
++		return;
 +	}
 +	const uint8_t *bssid = f + 16u;
 +	uint16_t beacon_int = (uint16_t)(f[32] | ((uint16_t)f[33] << 8));
@@ -2057,41 +2829,117 @@ new file mode 100644
 +	lck_mtx_unlock(&cs_wlan_lock);
 +}
 +
-+static void
-+connac_handle_rx_mgmt(const uint8_t *tmp, uint32_t rlen, unsigned ring)
++static size_t
++connac_rxd_payload_offset(const uint8_t *tmp, uint32_t rlen, int8_t *out_rssi)
 +{
-+	if (rlen < 56u) {
-+		return;
-+	}
 +	uint16_t pkt_w = (uint16_t)(tmp[2] | ((uint16_t)tmp[3] << 8));
 +	uint8_t grp = (uint8_t)((pkt_w >> 9) & 0xFu);
-+	uint8_t hw_ch = tmp[5];
 +	uint8_t hdr_pad = (tmp[6] & (1u << 6)) ? 2u : 0u;
 +	size_t off = 20u; /* sizeof(HW_MAC_RX_DESC) on CONNAC (DW0..DW4) */
-+	int8_t rssi = -60;
++	if (out_rssi != NULL) {
++		*out_rssi = -60;
++	}
 +	if (grp & 0x8u) off += 16u; /* Group 4 */
 +	if (grp & 0x1u) off += 16u; /* Group 1 */
 +	if (grp & 0x2u) off += 8u;  /* Group 2 */
 +	if (grp & 0x4u) {           /* Group 3: RXV (u4RxVector[3] & 0xFF = RCPI0) */
-+		if (off + 16u <= rlen) {
++		if (out_rssi != NULL && off + 16u <= rlen) {
 +			uint8_t rcpi = tmp[off + 12u];
 +			if (rcpi > 0u && rcpi < 220u) {
-+				rssi = (int8_t)((int)rcpi / 2 - 110);
++				*out_rssi = (int8_t)((int)rcpi / 2 - 110);
 +			}
 +		}
 +		off += 24u;
 +	}
 +	off += hdr_pad;
++	return off;
++}
 +
-+	/* Locate 802.11 Beacon (0x80) or Probe Response (0x50): exact RXD offset first, then fallback scan */
++static void
++connac_handle_rx_data(const uint8_t *tmp, uint32_t rlen, unsigned ring)
++{
++	if (rlen < 34u) {
++		return;
++	}
++	size_t off = connac_rxd_payload_offset(tmp, rlen, NULL);
++	if (off + 14u > rlen) {
++		return;
++	}
++	const uint8_t *p = tmp + off;
++	size_t plen = rlen - off;
++	bool hdr_tran = (tmp[6] & 0x80u) != 0u; /* RX_STATUS_HEADER_TRAN */
++
++	cs.wifi_rx_data_pkts++;
++	if (hdr_tran) {
++		if (cs.wifi_rx_data_pkts <= 16u) {
++			uint16_t et = (uint16_t)(((uint16_t)p[12] << 8) | p[13]);
++			printf("BEGONIA WIFI: RX%u data#%u (802.3) len=%zu et=%#06x\n",
++			    ring, cs.wifi_rx_data_pkts, plen, et);
++		}
++		sweet80211_rx_eth(p, plen);
++		return;
++	}
++
++	/* Fallback: decap raw 802.11 Data + LLC/SNAP into 802.3 Ethernet II */
++	if (plen < 32u || ((p[0] >> 2) & 3u) != 2u) {
++		return;
++	}
++	uint8_t fc0 = p[0], fc1 = p[1];
++	size_t hlen = 24u;
++	if ((fc1 & 0x03u) == 0x03u) hlen += 6u;
++	if (fc0 & 0x80u) hlen += 2u; /* QoS */
++	if (fc1 & 0x80u) hlen += 4u; /* HTC */
++	if (hlen + 8u > plen) {
++		return;
++	}
++	const uint8_t *snap = p + hlen;
++	if (snap[0] != 0xAAu || snap[1] != 0xAAu || snap[2] != 0x03u) {
++		return;
++	}
++	size_t body_len = plen - hlen - 8u;
++	size_t eth_len = 14u + body_len;
++	if (eth_len > 1600u) {
++		return;
++	}
++	uint8_t *eth = kalloc_data(eth_len, Z_WAITOK);
++	if (eth == NULL) {
++		return;
++	}
++	memcpy(eth, p + 4u, 6u);                            /* DA = Addr1 */
++	memcpy(eth + 6u, (fc1 & 0x02u) ? (p + 16u) : (p + 10u), 6u); /* SA = Addr3 (FromDS) or Addr2 */
++	eth[12] = snap[6];
++	eth[13] = snap[7];
++	if (body_len > 0) {
++		memcpy(eth + 14u, snap + 8u, body_len);
++	}
++	if (cs.wifi_rx_data_pkts <= 16u) {
++		uint16_t et = (uint16_t)(((uint16_t)eth[12] << 8) | eth[13]);
++		printf("BEGONIA WIFI: RX%u data#%u (decap) len=%zu et=%#06x\n",
++		    ring, cs.wifi_rx_data_pkts, eth_len, et);
++	}
++	sweet80211_rx_eth(eth, eth_len);
++	kfree_data(eth, eth_len);
++}
++
++static void
++connac_handle_rx_mgmt(const uint8_t *tmp, uint32_t rlen, unsigned ring)
++{
++	if (rlen < 44u) {
++		return;
++	}
++	uint16_t pkt_w = (uint16_t)(tmp[2] | ((uint16_t)tmp[3] << 8));
++	uint8_t grp = (uint8_t)((pkt_w >> 9) & 0xFu);
++	uint8_t hw_ch = tmp[5];
++	int8_t rssi = -60;
++	size_t off = connac_rxd_payload_offset(tmp, rlen, &rssi);
++
++	/* Check exact RXD offset first for any 802.11 Mgmt frame (type == 0), else scan for Beacon/ProbeResp */
 +	size_t foff = rlen;
-+	if (off + 38u <= rlen && (tmp[off] == 0x80u || tmp[off] == 0x50u) && tmp[off + 1u] == 0x00u) {
++	if (off + 24u <= rlen && ((tmp[off] >> 2) & 3u) == 0u) {
 +		foff = off;
-+	} else if (off >= 4u && off - 4u + 38u <= rlen &&
-+	    (tmp[off - 4u] == 0x80u || tmp[off - 4u] == 0x50u) && tmp[off - 3u] == 0x00u) {
++	} else if (off >= 4u && off - 4u + 24u <= rlen && ((tmp[off - 4u] >> 2) & 3u) == 0u) {
 +		foff = off - 4u;
-+	} else {
-+		/* Search aligned 2-byte offsets 16..112 for valid 802.11 Beacon/ProbeResp (fc0=0x80/0x50, fc1=0x00) */
++	} else if (rlen >= 56u) {
 +		size_t lim = MIN((size_t)rlen - 38u, (size_t)112u);
 +		for (size_t s = 16u; s <= lim; s += 2u) {
 +			if ((tmp[s] == 0x80u || tmp[s] == 0x50u) && tmp[s + 1u] == 0x00u &&
@@ -2101,16 +2949,231 @@ new file mode 100644
 +			}
 +		}
 +	}
++	if (foff + 24u > rlen) {
++		return;
++	}
++
++	const uint8_t *f = tmp + foff;
++	size_t flen = rlen - foff;
++	uint8_t fc0 = f[0];
++
 +	static unsigned mgmt_logged;
 +	if (mgmt_logged < 12u) {
 +		mgmt_logged++;
-+		size_t p = (foff < rlen) ? foff : MIN(off, (size_t)rlen - 4u);
 +		printf("BEGONIA WIFI: RX%u mgmt#%u len=%u pkt=%#06x grp=%#x ch=%u off=%zu foff=%zu b=%02x %02x %02x %02x\n",
-+		    ring, mgmt_logged, rlen, pkt_w, grp, hw_ch, off, foff < rlen ? foff : (size_t)999u,
-+		    tmp[p], tmp[p + 1u], tmp[p + 2u], tmp[p + 3u]);
++		    ring, mgmt_logged, rlen, pkt_w, grp, hw_ch, off, foff,
++		    f[0], f[1], f[2], f[3]);
 +	}
-+	if (foff + 38u <= rlen) {
-+		connac_record_beacon(tmp + foff, rlen - foff, hw_ch, rssi);
++
++	if (fc0 == 0x80u || fc0 == 0x50u) {
++		if (flen >= 38u) {
++			connac_record_beacon(f, flen, hw_ch, rssi);
++		}
++		return;
++	}
++
++	/* STA Join & Link Management frames */
++	if (cs.sta_state == CONNAC_STA_IDLE) {
++		return;
++	}
++	if (memcmp(f + 16u, cs.sta_req.bssid, 6u) != 0) {
++		return;
++	}
++	if (fc0 == 0xB0u && cs.sta_state == CONNAC_STA_WAIT_AUTH && flen >= 30u) {
++		/* Authentication Response */
++		if (memcmp(f + 4u, cs.sta_req.mac, 6u) != 0) {
++			return;
++		}
++		uint16_t aseq = (uint16_t)(f[26] | ((uint16_t)f[27] << 8));
++		uint16_t astatus = (uint16_t)(f[28] | ((uint16_t)f[29] << 8));
++		printf("BEGONIA WIFI: RX AuthResp seq=%u status=%u\n", aseq, astatus);
++		if (astatus != 0u) {
++			connac_sta_teardown(false);
++			sweet80211_assoc_result((int)astatus, cs.sta_req.bssid, cs.sta_req.mhz, NULL, 0u);
++			return;
++		}
++		connac_send_update_starec(2u, 0u, &cs.sta_req);
++		cs.sta_state = CONNAC_STA_WAIT_ASSOC;
++		cs.sta_retries = 0u;
++		cs.sta_deadline_ns = cs_now_ns() + 400000000ull;
++		connac_tx_assoc_req();
++	} else if ((fc0 == 0x10u || fc0 == 0x30u) && cs.sta_state == CONNAC_STA_WAIT_ASSOC && flen >= 30u) {
++		/* Association / Reassociation Response */
++		if (memcmp(f + 4u, cs.sta_req.mac, 6u) != 0) {
++			return;
++		}
++		uint16_t status = (uint16_t)(f[26] | ((uint16_t)f[27] << 8));
++		uint16_t aid = (uint16_t)((f[28] | ((uint16_t)f[29] << 8)) & 0x3FFFu);
++		printf("BEGONIA WIFI: RX AssocResp status=%u aid=%u ie_len=%zu\n",
++		    status, aid, flen - 30u);
++		if (status != 0u) {
++			connac_sta_teardown(false);
++			sweet80211_assoc_result((int)status, cs.sta_req.bssid, cs.sta_req.mhz, NULL, 0u);
++			return;
++		}
++		cs.sta_aid = aid;
++		cs.sta_state = CONNAC_STA_CONNECTED;
++		connac_send_update_starec(3u, aid, &cs.sta_req);
++		connac_send_set_bss_info(1u, &cs.sta_req);
++		connac_send_pm_connected(aid, cs.sta_req.beacon_int);
++		if (cs.sta_ch_active) {
++			connac_send_ch_privilege(1u, cs.sta_req.mhz);
++		}
++		printf("BEGONIA WIFI: ASSOCIATED bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u aid=%u\n",
++		    cs.sta_req.bssid[0], cs.sta_req.bssid[1], cs.sta_req.bssid[2],
++		    cs.sta_req.bssid[3], cs.sta_req.bssid[4], cs.sta_req.bssid[5],
++		    cs.sta_req.mhz, aid);
++		sweet80211_assoc_result(0, cs.sta_req.bssid, cs.sta_req.mhz,
++		    flen > 30u ? f + 30u : NULL, flen > 30u ? flen - 30u : 0u);
++	} else if ((fc0 == 0xC0u || fc0 == 0xA0u) && flen >= 26u) {
++		/* Deauthentication / Disassociation from AP */
++		if (memcmp(f + 4u, cs.sta_req.mac, 6u) == 0 ||
++		    (f[4] == 0xffu && f[5] == 0xffu && f[6] == 0xffu)) {
++			uint16_t reason = (uint16_t)(f[24] | ((uint16_t)f[25] << 8));
++			printf("BEGONIA WIFI: RX Deauth/Disassoc fc=%#x reason=%u\n", fc0, reason);
++			connac_sta_teardown(false);
++			sweet80211_deauth_ind(reason);
++		}
++	}
++}
++
++static void
++connac_dispatch_rx_pkt(const uint8_t *tmp, uint32_t rlen, unsigned ring)
++{
++	uint16_t pkt_w = (uint16_t)(tmp[2] | ((uint16_t)tmp[3] << 8));
++	uint8_t pkt_type = (uint8_t)((pkt_w >> 13) & 0x7u);
++
++	if (pkt_type == 5u) {
++		/* RX_PKT_TYPE_MSDU_REPORT (TX token return) */
++		cs.wifi_rx_msdu_rpts++;
++		return;
++	}
++	if (pkt_type == 2u) {
++		/* RX_PKT_TYPE_RX_DATA */
++		connac_handle_rx_data(tmp, rlen, ring);
++		return;
++	}
++	if (pkt_type == 7u) {
++		/* RX_PKT_TYPE_SW_DEFINED: Firmware Event (0xE000) vs SW Frame (0xE001) */
++		bool is_evt = (rlen >= 25u && tmp[22] == 0x00u && tmp[23] == 0xE0u) ||
++		              (rlen >= 21u && tmp[18] == 0x00u && tmp[19] == 0xE0u);
++		if (is_evt) {
++			uint8_t eid = (rlen >= 25u && tmp[22] == 0x00u && tmp[23] == 0xE0u) ? tmp[24] : tmp[20];
++			cs.wifi_rx_evts++;
++			if (cs.wifi_rx_evts <= 16u) {
++				printf("BEGONIA WIFI: RX%u evt#%u len=%u pkt=%#06x eid=%#x\n",
++				    ring, cs.wifi_rx_evts, rlen, pkt_w, eid);
++			}
++			if (eid == CONNAC_EVT_SCAN_DONE && cs.wifi_scan_active) {
++				cs.wifi_scan_active = false;
++				printf("BEGONIA WIFI: EVENT_ID_SCAN_DONE (bss=%u beacons=%u)\n",
++				    cs.nbss, cs.wifi_rx_beacons);
++				sweet80211_scan_done();
++			} else if (eid == CONNAC_EVT_CH_PRIVILEGE && cs.sta_state == CONNAC_STA_WAIT_CH) {
++				printf("BEGONIA WIFI: EVENT_ID_CH_PRIVILEGE granted\n");
++				cs.sta_ch_granted = true;
++			}
++			return;
++		}
++		/* SW_FRAME: check DW3 ucOFLD bits [13:12] (1=EAPOL, 2=ARP/NS, 3=TDLS) */
++		uint32_t dw3 = (uint32_t)tmp[12] | ((uint32_t)tmp[13] << 8) |
++		               ((uint32_t)tmp[14] << 16) | ((uint32_t)tmp[15] << 24);
++		uint8_t ofld = (uint8_t)((dw3 >> 12) & 0x3u);
++		if (ofld != 0u) {
++			connac_handle_rx_data(tmp, rlen, ring);
++		} else {
++			connac_handle_rx_mgmt(tmp, rlen, ring);
++		}
++		return;
++	}
++	connac_handle_rx_mgmt(tmp, rlen, ring);
++}
++
++static void
++connac_sta_step(void)
++{
++	/* 1. Handle pending disassociate */
++	bool do_disassoc = false;
++	lck_mtx_lock(&cs_wlan_lock);
++	if (cs.sta_disassoc_pending) {
++		cs.sta_disassoc_pending = false;
++		do_disassoc = true;
++	}
++	lck_mtx_unlock(&cs_wlan_lock);
++	if (do_disassoc) {
++		printf("BEGONIA WIFI: disassociate requested\n");
++		connac_sta_teardown(true);
++	}
++
++	/* 2. Handle pending associate */
++	bool do_assoc = false;
++	struct sweet_wlan_assoc_req req;
++	lck_mtx_lock(&cs_wlan_lock);
++	if (cs.sta_assoc_pending) {
++		cs.sta_assoc_pending = false;
++		req = cs.sta_req;
++		do_assoc = true;
++	}
++	lck_mtx_unlock(&cs_wlan_lock);
++
++	if (do_assoc) {
++		if (cs.wifi_scan_active) {
++			uint8_t cancel[4] = { cs.wifi_cmd_seq, 0u, 0u, 0u };
++			(void)wpdma_send_wifi_cmd(CONNAC_CMD_SCAN_CANCEL, 1u, cancel, sizeof(cancel));
++			cs.wifi_scan_active = false;
++		}
++		if (cs.sta_bss_active || cs.sta_state != CONNAC_STA_IDLE) {
++			connac_sta_teardown(true);
++		}
++		cs.sta_req = req;
++		cs.sta_aid = 0u;
++		cs.sta_seq = 0u;
++		cs.sta_retries = 0u;
++		cs.sta_ch_granted = false;
++		cs.wlan_ptk_ready = false;
++		cs.wlan_gtk_ready = false;
++
++		printf("BEGONIA WIFI: STA join \"%.*s\" bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u auth=%#x/%#x rsn=%u\n",
++		    (int)req.ssid_len, (const char *)req.ssid,
++		    req.bssid[0], req.bssid[1], req.bssid[2], req.bssid[3], req.bssid[4], req.bssid[5],
++		    req.mhz, req.auth_lower, req.auth_upper, req.rsn_ie_len);
++
++		connac_send_bss_activate(1u, req.mac);
++		cs.sta_bss_active = true;
++		connac_send_set_bss_info(0u, &req);
++		connac_send_update_starec(1u, 0u, &req);
++		connac_send_ch_privilege(0u, req.mhz);
++		cs.sta_state = CONNAC_STA_WAIT_CH;
++		cs.sta_deadline_ns = cs_now_ns() + 200000000ull; /* wait up to 200ms for CH grant */
++		return;
++	}
++
++	uint64_t now = cs_now_ns();
++	if (cs.sta_state == CONNAC_STA_WAIT_CH) {
++		if (cs.sta_ch_granted || now >= cs.sta_deadline_ns) {
++			cs.sta_state = CONNAC_STA_WAIT_AUTH;
++			cs.sta_retries = 0u;
++			cs.sta_deadline_ns = now + 400000000ull;
++			connac_tx_auth_req();
++		}
++	} else if (cs.sta_state == CONNAC_STA_WAIT_AUTH && now >= cs.sta_deadline_ns) {
++		if (++cs.sta_retries < 4u) {
++			cs.sta_deadline_ns = now + 400000000ull;
++			connac_tx_auth_req();
++		} else {
++			printf("BEGONIA WIFI: Auth timeout\n");
++			connac_sta_teardown(false);
++			sweet80211_assoc_result(ETIMEDOUT, cs.sta_req.bssid, cs.sta_req.mhz, NULL, 0u);
++		}
++	} else if (cs.sta_state == CONNAC_STA_WAIT_ASSOC && now >= cs.sta_deadline_ns) {
++		if (++cs.sta_retries < 4u) {
++			cs.sta_deadline_ns = now + 400000000ull;
++			connac_tx_assoc_req();
++		} else {
++			printf("BEGONIA WIFI: Assoc timeout\n");
++			connac_sta_teardown(false);
++			sweet80211_assoc_result(ETIMEDOUT, cs.sta_req.bssid, cs.sta_req.mhz, NULL, 0u);
++		}
 +	}
 +}
 +
@@ -2122,7 +3185,7 @@ new file mode 100644
 +	}
 +	unsigned got = 0u;
 +
-+	/* 1. Drain RX Ring 1 (CONNAC delivers BOTH Firmware Events 0xE000 AND 802.11 Mgmt/Beacons 0xE001 here!) */
++	/* 1. Drain RX Ring 1 (FW Events, RX Mgmt, EAPOL/ARP OFLD) */
 +	for (unsigned n = 0; n < WIFI_RX1_RING_CNT; n++) {
 +		uint32_t ri = cs.rx1_idx;
 +		uint32_t w1 = wpdma_desc_word1(cs.wifi_dma_kva + WIFI_RX1_RING_OFF, ri);
@@ -2132,30 +3195,11 @@ new file mode 100644
 +		uint32_t rlen = (w1 >> 16) & 0x3FFFu;
 +		vm_offset_t rbuf_kva = cs.wifi_dma_kva + WIFI_RX1_BUF_OFF + (size_t)ri * WIFI_SLOT_BUF_SIZE;
 +		uint64_t rbuf_pa = cs.wifi_dma_pa + WIFI_RX1_BUF_OFF + (uint64_t)ri * WIFI_SLOT_BUF_SIZE;
-+		if (rlen >= 24u && rlen <= WIFI_SLOT_BUF_SIZE) {
++		if (rlen >= 20u && rlen <= WIFI_SLOT_BUF_SIZE) {
 +			uint8_t *tmp = kalloc_data(rlen, Z_WAITOK);
 +			if (tmp != NULL) {
 +				cs_mmio_fromio(tmp, rbuf_kva, rlen);
-+				uint16_t pkt_w = (uint16_t)(tmp[2] | ((uint16_t)tmp[3] << 8));
-+				bool is_evt = (rlen >= 25u && tmp[22] == 0x00u && tmp[23] == 0xE0u) ||
-+				              (rlen >= 21u && tmp[18] == 0x00u && tmp[19] == 0xE0u);
-+				if (is_evt) {
-+					uint8_t eid = (rlen >= 25u && tmp[22] == 0x00u && tmp[23] == 0xE0u) ? tmp[24] : tmp[20];
-+					cs.wifi_rx_evts++;
-+					if (cs.wifi_rx_evts <= 12u) {
-+						printf("BEGONIA WIFI: RX1 evt#%u len=%u pkt=%#06x eid=%#x\n",
-+						    cs.wifi_rx_evts, rlen, pkt_w, eid);
-+					}
-+					if (eid == 0x0Du && cs.wifi_scan_active) { /* EVENT_ID_SCAN_DONE */
-+						cs.wifi_scan_active = false;
-+						printf("BEGONIA WIFI: EVENT_ID_SCAN_DONE (bss=%u beacons=%u)\n",
-+						    cs.nbss, cs.wifi_rx_beacons);
-+						sweet80211_scan_done();
-+					}
-+				} else {
-+					/* RXM_RXD_PKT_TYPE_SW_FRAME (0xE001) or RX_DATA: 802.11 Management / Beacon! */
-+					connac_handle_rx_mgmt(tmp, rlen, 1u);
-+				}
++				connac_dispatch_rx_pkt(tmp, rlen, 1u);
 +				kfree_data(tmp, rlen);
 +			}
 +		}
@@ -2165,7 +3209,7 @@ new file mode 100644
 +		got++;
 +	}
 +
-+	/* 2. Drain RX Ring 0 (Data / Management frames) */
++	/* 2. Drain RX Ring 0 (Data / Management / MSDU report frames) */
 +	for (unsigned n = 0; n < WIFI_RX0_RING_CNT; n++) {
 +		uint32_t ri = cs.rx0_idx;
 +		uint32_t w1 = wpdma_desc_word1(cs.wifi_dma_kva + WIFI_RX0_RING_OFF, ri);
@@ -2175,11 +3219,11 @@ new file mode 100644
 +		uint32_t rlen = (w1 >> 16) & 0x3FFFu;
 +		vm_offset_t rbuf_kva = cs.wifi_dma_kva + WIFI_RX0_BUF_OFF + (size_t)ri * WIFI_SLOT_BUF_SIZE;
 +		uint64_t rbuf_pa = cs.wifi_dma_pa + WIFI_RX0_BUF_OFF + (uint64_t)ri * WIFI_SLOT_BUF_SIZE;
-+		if (rlen >= 56u && rlen <= WIFI_SLOT_BUF_SIZE) {
++		if (rlen >= 20u && rlen <= WIFI_SLOT_BUF_SIZE) {
 +			uint8_t *tmp = kalloc_data(rlen, Z_WAITOK);
 +			if (tmp != NULL) {
 +				cs_mmio_fromio(tmp, rbuf_kva, rlen);
-+				connac_handle_rx_mgmt(tmp, rlen, 0u);
++				connac_dispatch_rx_pkt(tmp, rlen, 0u);
 +				kfree_data(tmp, rlen);
 +			}
 +		}
@@ -2189,15 +3233,22 @@ new file mode 100644
 +		got++;
 +	}
 +
-+	/* 3. Kick pending scan request or complete timed scan */
++	/* 3. Advance STA state machine (join / auth / assoc / disassoc) */
++	connac_sta_step();
++
++	/* 4. Kick pending scan request (deferred only while mid-handshake) */
 +	bool kick = false;
-+	lck_mtx_lock(&cs_wlan_lock);
-+	if (cs.wifi_scan_pending) {
-+		cs.wifi_scan_pending = false;
-+		cs.nbss = 0;
-+		kick = true;
++	if (cs.sta_state == CONNAC_STA_IDLE || cs.sta_state == CONNAC_STA_CONNECTED) {
++		lck_mtx_lock(&cs_wlan_lock);
++		if (cs.wifi_scan_pending) {
++			cs.wifi_scan_pending = false;
++			if (cs.sta_state == CONNAC_STA_IDLE) {
++				cs.nbss = 0;
++			}
++			kick = true;
++		}
++		lck_mtx_unlock(&cs_wlan_lock);
 +	}
-+	lck_mtx_unlock(&cs_wlan_lock);
 +
 +	if (kick) {
 +		struct connac_cmd_scan_req_v2 *req = kalloc_data(sizeof(*req), Z_WAITOK | Z_ZERO);
@@ -2213,7 +3264,7 @@ new file mode 100644
 +			req->channel_min_dwell_time = 20u;
 +			req->channel_type = 0u;           /* SCAN_CHANNEL_FULL (2.4 + 5 GHz) */
 +			memset(req->bssid, 0xff, 6u);
-+			bool sent = wpdma_send_wifi_cmd(0x03u, 1u, req, sizeof(*req));
++			bool sent = wpdma_send_wifi_cmd(CONNAC_CMD_SCAN_REQ_V2, 1u, req, sizeof(*req));
 +			kfree_data(req, sizeof(*req));
 +			cs.wifi_scan_active = true;
 +			cs.wifi_scan_deadline_ns = cs_now_ns() + 3500000000ull;
@@ -2243,7 +3294,7 @@ new file mode 100644
 +		}
 +		cs_sleep_ms(1);
 +	}
-+	wr32(cs.hif_on, CONN_HIF_ON_IRQ_ENA, 1u);      /* asicCapInit: CONN_HIF_ON_IRQ_ENA = BIT(0) */
++	wr32(cs.hif_on, CONN_HIF_ON_IRQ_ENA, 1u);
 +	wr32(cs.pdma, WPDMA_INT_STA, 0xFFFFFFFFu);
 +	uint32_t sys_rev = rd32(cs.pdma, CONN_HIF_SYS_REV);
 +	printf("BEGONIA WIFI: WFSYS driver-own=%d LPCTL=%#x HIF_SYS_REV=%#x\n",
@@ -2252,7 +3303,7 @@ new file mode 100644
 +		return;
 +	}
 +
-+	/* 2. Read WIFI_RAM_CODE_soc1_0_2a_1.bin and parse gen4m v2 tailer (36B common + N*40B regions) */
++	/* 2. Read WIFI_RAM_CODE_soc1_0_2a_1.bin and parse gen4m v2 tailer */
 +	uint8_t *fw = NULL;
 +	size_t fw_len = 0;
 +	if (!cs_fw_read("WIFI_RAM_CODE_soc1_0_2a_1.bin", &fw, &fw_len) || fw_len < 128u) {
@@ -2288,7 +3339,7 @@ new file mode 100644
 +	delay(200);
 +	wr32(cs.pdma, WPDMA_RST_PTR, 0xFFFFFFFFu);
 +
-+	/* Populate RX Ring 1 (EVT, 16 independent 2 KiB slots) and RX Ring 0 (DATA/MGMT, 32 slots) */
++	/* Populate RX Ring 1 (EVT/MGMT, 16 slots) and RX Ring 0 (DATA/MGMT, 32 slots) */
 +	for (unsigned k = 0; k < WIFI_RX1_RING_CNT; k++) {
 +		uint64_t pa = cs.wifi_dma_pa + WIFI_RX1_BUF_OFF + (uint64_t)k * WIFI_SLOT_BUF_SIZE;
 +		wpdma_desc_write(cs.wifi_dma_kva + WIFI_RX1_RING_OFF, k, pa, (WIFI_SLOT_BUF_SIZE << 16));
@@ -2298,11 +3349,17 @@ new file mode 100644
 +		wpdma_desc_write(cs.wifi_dma_kva + WIFI_RX0_RING_OFF, k, pa, (WIFI_SLOT_BUF_SIZE << 16));
 +	}
 +
-+	/* Program TX Ring 3 (FWDL), TX Ring 15 (CMD), RX Ring 0 (DATA), RX Ring 1 (EVT) */
++	/* Program TX0 (DATA), TX3 (FWDL), TX15 (CMD/MGMT), RX0 (DATA), RX1 (EVT) */
++	uint64_t tx0_pa  = cs.wifi_dma_pa + WIFI_TX0_RING_OFF;
 +	uint64_t tx3_pa  = cs.wifi_dma_pa + WIFI_TX3_RING_OFF;
 +	uint64_t tx15_pa = cs.wifi_dma_pa + WIFI_TX15_RING_OFF;
 +	uint64_t rx0_pa  = cs.wifi_dma_pa + WIFI_RX0_RING_OFF;
 +	uint64_t rx1_pa  = cs.wifi_dma_pa + WIFI_RX1_RING_OFF;
++
++	wr32(cs.pdma, WPDMA_TX_RING0 + 0u * 0x10u + 0x0u, (uint32_t)(tx0_pa & 0xFFFFFFFFu));
++	wr32(cs.pdma, WPDMA_TX_RING0_EXT + 0u * 4u, (uint32_t)((tx0_pa >> 32) & 0xfu));
++	wr32(cs.pdma, WPDMA_TX_RING0 + 0u * 0x10u + 0x4u, WIFI_TX0_RING_CNT);
++	wr32(cs.pdma, WPDMA_TX_RING0 + 0u * 0x10u + 0x8u, 0u);
 +
 +	wr32(cs.pdma, WPDMA_TX_RING0 + 3u * 0x10u + 0x0u, (uint32_t)(tx3_pa & 0xFFFFFFFFu));
 +	wr32(cs.pdma, WPDMA_TX_RING0_EXT + 3u * 4u, (uint32_t)((tx3_pa >> 32) & 0xfu));
@@ -2324,7 +3381,7 @@ new file mode 100644
 +	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x4u, WIFI_RX1_RING_CNT);
 +	wr32(cs.pdma, WPDMA_RX_RING0 + 1u * 0x10u + 0x8u, WIFI_RX1_RING_CNT - 1u);
 +
-+	/* Enable PDMA + bypass_dmashdl_txring3 (bit 9, exact match to asicEnableFWDownload(TRUE)) */
++	/* Enable PDMA + bypass_dmashdl_txring3 (bit 9) */
 +	uint32_t glo = rd32(cs.pdma, WPDMA_GLO_CFG);
 +	glo |= (1u << 0) | (1u << 2) | (3u << 4) | (1u << 6) | (1u << 9) | (2u << 10) |
 +	       (1u << 12) | (1u << 26) | (1u << 30);
@@ -2332,8 +3389,9 @@ new file mode 100644
 +	wr32(cs.pdma, WPDMA_PAUSE_TX_Q, 0u);
 +	rmw32(cs.pdma, CONN_SLPPROT_CTRL, 0u, (1u << 4));
 +
-+	/* 4. Copy EMI regions directly + WPDMA-download SRAM regions in <=2048B chunks */
++	/* 4. Copy EMI regions directly + WPDMA-download SRAM regions */
 +	uint32_t tx3_idx = 0u;
++	cs.tx0_idx = 0u;
 +	cs.tx15_idx = 0u;
 +	cs.rx0_idx = 0u;
 +	cs.rx1_idx = 0u;
@@ -2357,7 +3415,7 @@ new file mode 100644
 +				copied_emi++;
 +			}
 +		} else if (!(feat & 0x40u)) {
-+			uint32_t dmode = (1u << 31); /* DOWNLOAD_CONFIG_ACK_OPTION */
++			uint32_t dmode = (1u << 31);
 +			if (feat & 0x01u) {
 +				dmode |= (1u << 3) | (feat & 0x06u) | 0x01u;
 +				if (feat & 0x10u) {
@@ -2375,7 +3433,7 @@ new file mode 100644
 +				while (sent < slen && ok) {
 +					size_t chunk = slen - sent;
 +					if (chunk > 2048u) {
-+						chunk = 2048u; /* CMD_PKT_SIZE_FOR_IMAGE */
++						chunk = 2048u;
 +					}
 +					ok = wpdma_send_init(&tx3_idx, &cs.rx1_idx, &seq,
 +					    0x00u, fw + off + sent, chunk, false, NULL);
@@ -2391,7 +3449,7 @@ new file mode 100644
 +	cs_fw_free(fw, fw_len);
 +	printf("BEGONIA WIFI: FWDL done (emi=%u dma=%u / nreg=%u)\n", copied_emi, dl_dma, nreg);
 +
-+	/* 5. Send INIT_CMD_ID_WIFI_START (cid=0x02, payload={override=0, addr=0}) */
++	/* 5. Send INIT_CMD_ID_WIFI_START */
 +	uint32_t start_cfg[2] = { 0u, 0u };
 +	uint8_t start_ack[32] = { 0 };
 +	bool start_ok = wpdma_send_init(&tx3_idx, &cs.rx1_idx, &seq,
@@ -2402,7 +3460,7 @@ new file mode 100644
 +	printf("BEGONIA WIFI: WIFI_START ok=%d eid=%#x seq=%u st=%#x tx3_didx=%u rx1_didx=%u INT_STA=%#x\n",
 +	    start_ok ? 1 : 0, start_ack[20], start_ack[21], start_ack[24], tx_didx, rx_didx, int_sta);
 +
-+	/* Disable FWDL bypass and initialize DMASHDL (asicEnableFWDownload(FALSE) + asicPcieDmaShdlInit) */
++	/* Disable FWDL bypass and initialize DMASHDL */
 +	rmw32(cs.pdma, WPDMA_GLO_CFG, (1u << 9), 0u);
 +	if (start_ok && start_ack[24] == 0u) {
 +		wr32(cs.dmashdl, DMASHDL_PKT_MAX_SIZE, (0x18u << 16) | 0x1u);
@@ -2413,15 +3471,19 @@ new file mode 100644
 +		}
 +		cs_sleep_ms(50);
 +		cs.wifi_up = true;
-+		/* Probe N9 runtime firmware on TX Ring 15: GET_NIC_CAPABILITY (0x80) + NIC_POWER_CTRL active + open RX filter */
-+		bool cap_ok = wpdma_send_wifi_cmd(0x80u, 0u, NULL, 0u);
++
++		/* Configure 802.3 Ethernet II host interface, active power, and open RX filter */
++		struct connac_cmd_basic_config bc;
++		bzero(&bc, sizeof(bc));
++		bool bc_ok = wpdma_send_wifi_cmd(CONNAC_CMD_BASIC_CONFIG, 1u, &bc, sizeof(bc));
++		bool cap_ok = wpdma_send_wifi_cmd(CONNAC_CMD_GET_NIC_CAPABILITY, 0u, NULL, 0u);
 +		uint32_t pwr_on = 0u;
-+		bool pwr_ok = wpdma_send_wifi_cmd(0x04u, 1u, &pwr_on, sizeof(pwr_on));
++		bool pwr_ok = wpdma_send_wifi_cmd(CONNAC_CMD_NIC_POWER_CTRL, 1u, &pwr_on, sizeof(pwr_on));
 +		uint32_t rx_flt = 0u;
-+		bool flt_ok = wpdma_send_wifi_cmd(0x0Au, 1u, &rx_flt, sizeof(rx_flt));
-+		printf("BEGONIA WIFI: CONNAC runtime ready (cap_tx=%d pwr_tx=%d flt_tx=%d)\n",
-+		    cap_ok ? 1 : 0, pwr_ok ? 1 : 0, flt_ok ? 1 : 0);
-+		/* Kick an immediate boot scan so Settings -> Wi-Fi and boot logs see live APs right away */
++		bool flt_ok = wpdma_send_wifi_cmd(CONNAC_CMD_SET_RX_FILTER, 1u, &rx_flt, sizeof(rx_flt));
++		printf("BEGONIA WIFI: CONNAC runtime ready (bc=%d cap=%d pwr=%d flt=%d)\n",
++		    bc_ok ? 1 : 0, cap_ok ? 1 : 0, pwr_ok ? 1 : 0, flt_ok ? 1 : 0);
++
 +		lck_mtx_lock(&cs_wlan_lock);
 +		cs.wifi_scan_pending = true;
 +		lck_mtx_unlock(&cs_wlan_lock);
@@ -2461,6 +3523,105 @@ new file mode 100644
 +	}
 +	lck_mtx_unlock(&cs_wlan_lock);
 +	return err;
++}
++
++int
++begonia_wlan_associate(const struct sweet_wlan_assoc_req *req)
++{
++	if (!cs.wifi_up || req == NULL) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&cs_wlan_lock);
++	cs.sta_req = *req;
++	cs.sta_disassoc_pending = false;
++	cs.sta_assoc_pending = true;
++	lck_mtx_unlock(&cs_wlan_lock);
++	return 0;
++}
++
++int
++begonia_wlan_disassociate(void)
++{
++	if (!cs.wifi_up) {
++		return 0;
++	}
++	lck_mtx_lock(&cs_wlan_lock);
++	cs.sta_assoc_pending = false;
++	cs.sta_disassoc_pending = true;
++	lck_mtx_unlock(&cs_wlan_lock);
++	return 0;
++}
++
++int
++begonia_wlan_set_key(const struct sweet_wlan_key_req *req)
++{
++	if (!cs.wifi_up || req == NULL) {
++		return ENXIO;
++	}
++	uint8_t alg = CONNAC_CIPHER_NONE;
++	switch (req->cipher) {
++	case 1u: alg = CONNAC_CIPHER_WEP40; break;
++	case 2u: alg = CONNAC_CIPHER_WEP104; break;
++	case 3u: alg = CONNAC_CIPHER_TKIP; break;
++	case 5u: alg = CONNAC_CIPHER_CCMP; break;
++	default: alg = CONNAC_CIPHER_NONE; break;
++	}
++	struct connac_cmd_802_11_key k;
++	bzero(&k, sizeof(k));
++	k.add_remove = req->add ? 1u : 0u;
++	k.tx_key = req->pairwise ? 1u : 0u;
++	k.key_type = req->pairwise ? 1u : 0u;
++	k.is_authenticator = 0u;
++	bool peer_nz = (req->peer[0] | req->peer[1] | req->peer[2] |
++	                req->peer[3] | req->peer[4] | req->peer[5]) != 0u;
++	memcpy(k.peer_addr, peer_nz ? req->peer : cs.sta_req.bssid, 6u);
++	k.bss_idx = 0u;
++	k.algorithm_id = alg;
++	k.key_id = req->key_idx;
++	k.key_len = (uint8_t)MIN(req->key_len, 32u);
++	k.wlan_index = req->pairwise ? CONNAC_WLAN_IDX_AP : CONNAC_WLAN_IDX_BMC;
++	if (k.key_len > 0u) {
++		memcpy(k.key_material, req->key, k.key_len);
++	}
++	uint8_t rlen = (uint8_t)MIN(req->rsc_len, 16u);
++	if (rlen > 0u) {
++		memcpy(k.key_rsc, req->rsc, rlen);
++	}
++
++	bool ok = wpdma_send_wifi_cmd(CONNAC_CMD_ADD_REMOVE_KEY, 1u, &k, sizeof(k));
++	if (req->add && alg != CONNAC_CIPHER_NONE) {
++		if (req->pairwise) {
++			cs.wlan_ptk_ready = true;
++		} else {
++			cs.wlan_gtk_ready = true;
++		}
++	} else if (!req->add) {
++		if (req->pairwise) {
++			cs.wlan_ptk_ready = false;
++		} else {
++			cs.wlan_gtk_ready = false;
++		}
++	}
++	printf("BEGONIA WIFI: SET_KEY add=%u pw=%u alg=%u idx=%u len=%u wlan=%u ok=%d\n",
++	    k.add_remove, k.key_type, alg, k.key_id, k.key_len, k.wlan_index, ok ? 1 : 0);
++	return ok ? 0 : EIO;
++}
++
++int
++begonia_wlan_tx_eth(const uint8_t *frame, size_t len)
++{
++	if (!cs.wifi_up || cs.sta_state != CONNAC_STA_CONNECTED || frame == NULL || len < 14u) {
++		return ENETDOWN;
++	}
++	uint16_t et = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
++	if (et == 0x888Eu) {
++		/* EAPOL: unencrypted during initial 4-way handshake; protected once both PTK+GTK are installed (rekey) */
++		bool prot = cs.wlan_ptk_ready && cs.wlan_gtk_ready;
++		bool ok = wpdma_send_eapol_eth(frame, len, prot);
++		printf("BEGONIA WIFI: TX EAPOL len=%zu prot=%d ok=%d\n", len, prot ? 1 : 0, ok ? 1 : 0);
++		return ok ? 0 : EIO;
++	}
++	return wpdma_send_tx0_eth(frame, len, cs.wlan_ptk_ready) ? 0 : EIO;
 +}
 +
 +/* ------------------------------------------------------------------ */
@@ -2521,9 +3682,18 @@ new file mode 100644
 +			got += consys_wifi_poll_rx();
 +		}
 +
-+		if (got > 0 || cs.wifi_scan_active) {
++		bool wifi_busy = cs.wifi_scan_active || cs.sta_state != CONNAC_STA_IDLE ||
++		                 cs.sta_assoc_pending || cs.sta_disassoc_pending;
++		if (got > 0) {
 +			idle_streak = 0;
-+			cs_sleep_ms(got > 0 ? 1 : 5);
++			cs_sleep_ms(1);
++		} else if (wifi_busy) {
++			if (idle_streak < 50u) {
++				idle_streak++;
++				cs_sleep_ms(1);
++			} else {
++				cs_sleep_ms(cs.sta_state == CONNAC_STA_CONNECTED ? 3 : 2);
++			}
 +		} else {
 +			if (idle_streak < 50u) {
 +				idle_streak++;
@@ -2574,19 +3744,17 @@ diff --git a/bsd/dev/sweet_80211.c b/bsd/dev/sweet_80211.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_80211.c
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,1205 @@
 +/*
 + * Begonia / SWEET: Wi-Fi BSD/IOKit interface for iOS 18 wifid (boot-arg sweet80211=N).
 + *
-+ * Adapted from Bergamota's sweet_80211.c (patches 1100+1101+1103+1125) for XNU-11215 on
-+ * Redmi Note 8 Pro (begonia / MT6785). iOS 18 IO80211.framework falls back to the classic
-+ * SIOCGA80211 / SIOCSA80211 ioctl path when the matched IO80211Interface has no DriverKit
-+ * user client, using:
++ * Adapted from Bergamota's sweet_80211.c for XNU-11215 on Redmi Note 8 Pro
++ * (begonia / MT6785). iOS 18 IO80211.framework uses the SIOCGA80211 / SIOCSA80211
++ * ioctl path when the matched IO80211Interface has no DriverKit user client:
 + *   - BSD interface en0 (IFNET_FAMILY_ETHERNET, IFNET_SUBFAMILY_WIFI, IFM_IEEE80211),
 + *   - IOKit AppleWLANDriver (IO80211Controller, WiFiHardwareHealthy=true) ->
 + *     IO80211Interface (IO80211InterfaceRole="Infrastructure"),
-+ *   - SIOCGA80211 / SIOCSA80211 ioctls carrying struct sweet80211_req (40 bytes),
-+ *   - kernel events {KEV_VENDOR_APPLE, KEV_IEEE80211_CLASS, subclass 1}.
++ *   - Full STA associate / WPA2-PSK cipher key / en0 Ethernet II TX+RX / KEV_DL_LINK_ON.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -2608,6 +3776,7 @@ new file mode 100644
 +#include <net/kpi_interface.h>
 +#include <net/if_media.h>
 +#include <net/bpf.h>
++#include <net/net_kev.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +#include "sweet_board.h"
@@ -2633,9 +3802,13 @@ new file mode 100644
 +#define SIOCSA80211     _IOW('i', 200, struct sweet80211_req)   /* 0x802869c8 */
 +#define SIOCGA80211     _IOWR('i', 201, struct sweet80211_req)  /* 0xc02869c9 */
 +
-+/* APPLE80211_IOC_* */
++/* APPLE80211_IOC_* (verified against Apple80211 / IO80211 headers) */
 +#define IOC_SSID                  1
++#define IOC_AUTH_TYPE             2
++#define IOC_CIPHER_KEY            3
 +#define IOC_CHANNEL               4
++#define IOC_POWERSAVE             5
++#define IOC_PROTMODE              6
 +#define IOC_TXPOWER               7
 +#define IOC_RATE                  8
 +#define IOC_BSSID                 9
@@ -2649,20 +3822,39 @@ new file mode 100644
 +#define IOC_NOISE                 17
 +#define IOC_POWER                 19
 +#define IOC_ASSOCIATE             20
++#define IOC_ASSOCIATE_RESULT      21
 +#define IOC_DISASSOCIATE          22
 +#define IOC_SUPPORTED_CHANNELS    27
 +#define IOC_LOCALE                28
++#define IOC_DEAUTH                29
 +#define IOC_DRIVER_VERSION        43
 +#define IOC_HARDWARE_VERSION      44
++#define IOC_RSN_IE                46
++#define IOC_AP_IE_LIST            48
++#define IOC_STATS                 49
++#define IOC_ASSOCIATION_STATUS    50
 +#define IOC_COUNTRY_CODE          51
 +#define IOC_SCAN_REQ_MULTIPLE     86
 +#define IOC_HW_SUPPORTED_CHANNELS 254
 +#define IOC_MAX                   640
 +
++/* APPLE80211_S_* */
++#define S8_STATE_INIT             0u
++#define S8_STATE_SCAN             1u
++#define S8_STATE_AUTH             2u
++#define S8_STATE_ASSOC            3u
++#define S8_STATE_RUN              4u
++
 +/* APPLE80211_M_* event codes */
-+#define M_POWER_CHANGED               1
-+#define M_SCAN_DONE                   10
-+#define KEV_APPLE80211_EVENT_SUBCLASS 1
++#define M_POWER_CHANGED               1u
++#define M_SSID_CHANGED                2u
++#define M_BSSID_CHANGED               3u
++#define M_LINK_CHANGED                4u
++#define M_ASSOC_DONE                  9u
++#define M_SCAN_DONE                   10u
++#define M_RSN_HANDSHAKE_DONE          20u
++#define M_DEAUTH_RECEIVED             32u
++#define KEV_APPLE80211_EVENT_SUBCLASS 1u
 +
 +/* channel flags and modes */
 +#define C_FLAG_20MHZ    0x2u
@@ -2677,7 +3869,53 @@ new file mode 100644
 +#define OPMODE_STA      0x1u
 +#define LOCALE_ETSI     2u
 +
-+#define S80211_MAX_REPLY        (64u * 1024u)
++/* APPLE80211_KEY_FLAG_* */
++#define S8_KEY_FLAG_UNICAST   0x1u
++#define S8_KEY_FLAG_MULTICAST 0x2u
++#define S8_KEY_FLAG_TX        0x4u
++#define S8_KEY_FLAG_RX        0x8u
++
++#define S80211_MAX_REPLY      (64u * 1024u)
++
++/* Exact struct apple80211_key layout (148 bytes, verified against AirportSTAIOCTL) */
++struct s8_apple_key {
++	uint32_t version;           /* 0 */
++	uint32_t key_len;           /* 4 */
++	uint32_t key_cipher_type;   /* 8 */
++	uint16_t key_flags;         /* 12 */
++	uint16_t key_index;         /* 14 */
++	uint8_t  key[32];           /* 16 */
++	uint8_t  pad[30];           /* 48 (2 bytes natural align before u32) */
++	uint32_t key_rsc_len;       /* 80 */
++	uint8_t  key_rsc[8];        /* 84 */
++	uint8_t  key_ea[6];         /* 92 */
++	uint32_t wowl_kck_len;      /* 100 */
++	uint8_t  wowl_kck_key[16];  /* 104 */
++	uint32_t wowl_kek_len;      /* 120 */
++	uint8_t  wowl_kek_key[24];  /* 124 */
++};
++_Static_assert(__builtin_offsetof(struct s8_apple_key, key_rsc_len) == 80, "apple80211_key rsc_len");
++_Static_assert(__builtin_offsetof(struct s8_apple_key, key_ea) == 92, "apple80211_key key_ea");
++_Static_assert(__builtin_offsetof(struct s8_apple_key, wowl_kck_len) == 100, "apple80211_key kck_len");
++_Static_assert(sizeof(struct s8_apple_key) == 148, "apple80211_key size");
++
++/* Exact struct apple80211_assoc_data layout (468 bytes, verified against AirportSTAIOCTL) */
++struct s8_assoc_data {
++	uint32_t            version;        /* 0 */
++	uint16_t            ad_mode;        /* 4 */
++	uint16_t            ad_auth_lower;  /* 6 */
++	uint16_t            ad_auth_upper;  /* 8 */
++	uint32_t            ad_ssid_len;    /* 12 */
++	uint8_t             ad_ssid[32];    /* 16 */
++	uint8_t             ad_bssid[6];    /* 48 */
++	struct s8_apple_key ad_key;         /* 56 (0x38) */
++	uint16_t            ad_rsn_ie_len;  /* 204 */
++	uint8_t             ad_rsn_ie[258]; /* 206 */
++	uint32_t            ad_flags;       /* 464 */
++};
++_Static_assert(__builtin_offsetof(struct s8_assoc_data, ad_key) == 0x38, "assoc_data ad_key");
++_Static_assert(__builtin_offsetof(struct s8_assoc_data, ad_rsn_ie) == 206, "assoc_data ad_rsn_ie");
++_Static_assert(__builtin_offsetof(struct s8_assoc_data, ad_flags) == 464, "assoc_data ad_flags");
 +
 +/* Classic apple80211_scan_result layout (version 1, verified against IO80211) */
 +struct s8_scan_result {
@@ -2706,15 +3944,43 @@ new file mode 100644
 +_Static_assert(__builtin_offsetof(struct s8_scan_result, ssid_len) == 96, "scan result layout");
 +_Static_assert(__builtin_offsetof(struct s8_scan_result, ie_len) == 138, "scan result layout");
 +
++static LCK_GRP_DECLARE(s8_grp, "sweet_80211");
++static LCK_MTX_DECLARE(s8_lock, &s8_grp);
++static LCK_MTX_DECLARE(s8_tx_lock, &s8_grp);
++static uint8_t s8_tx_buf[1600];
++
 +static struct {
 +	int             stage;
 +	ifnet_t         ifp;
 +	uint8_t         mac[ETHER_ADDR_LEN];
 +	uint32_t        power;          /* 0 off, 1 on */
++	uint32_t        state;          /* S8_STATE_* */
++	uint32_t        auth_lower;
++	uint32_t        auth_upper;
++	uint32_t        assoc_result;
++	uint32_t        assoc_status;
 +	uint32_t        country_set;
 +	char            country[3];
 +	unsigned        scan_next;
 +	thread_call_t   scan_done;
++
++	/* Current associated / associating BSS info */
++	uint8_t         cur_bssid[6];
++	uint8_t         cur_ssid_len;
++	uint8_t         cur_ssid[32];
++	uint16_t        cur_mhz;
++	int8_t          cur_rssi;
++	int8_t          cur_noise;
++	uint16_t        cur_rsn_ie_len;
++	uint8_t         cur_rsn_ie[260];
++	uint16_t        cur_ap_ie_len;
++	uint8_t         cur_ap_ie[SWEET_WLAN_IE_MAX];
++
++	uint32_t        tx_pkts;
++	uint32_t        tx_errs;
++	uint32_t        rx_pkts;
++	uint32_t        rx_errs;
++
 +	volatile SInt32 logged;         /* log lines used (budget 512) */
 +	uint8_t         seen_get[IOC_MAX / 8];
 +	uint8_t         seen_set[IOC_MAX / 8];
@@ -2760,6 +4026,34 @@ new file mode 100644
 +}
 +
 +static void
++s8_post_link_event(uint32_t kev_dl_code)
++{
++	if (s8.ifp == NULL) {
++		return;
++	}
++	struct {
++		uint32_t if_family;
++		uint32_t if_unit;
++		char     if_name[IFNAMSIZ];
++	} ned;
++	bzero(&ned, sizeof(ned));
++	ned.if_family = ifnet_family(s8.ifp);
++	ned.if_unit = (uint32_t)ifnet_unit(s8.ifp);
++	strlcpy(ned.if_name, ifnet_name(s8.ifp), sizeof(ned.if_name));
++
++	struct kev_msg ev;
++	bzero(&ev, sizeof(ev));
++	ev.vendor_code = KEV_VENDOR_APPLE;
++	ev.kev_class = KEV_NETWORK_CLASS;
++	ev.kev_subclass = KEV_DL_SUBCLASS;
++	ev.event_code = kev_dl_code;
++	ev.dv[0].data_ptr = &ned;
++	ev.dv[0].data_length = sizeof(ned);
++	int err = kev_post_msg(&ev);
++	printf("SWEET 80211: KEV_DL %u -> %d\n", kev_dl_code, err);
++}
++
++static void
 +s8_scan_done(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 +{
 +	s8_post_event(M_SCAN_DONE, NULL, 0);
@@ -2771,6 +4065,113 @@ new file mode 100644
 +	if (s8.ifp != NULL) {
 +		s8_post_event(M_SCAN_DONE, NULL, 0);
 +	}
++}
++
++void
++sweet80211_assoc_result(int status, const uint8_t bssid[6], uint16_t mhz,
++    const uint8_t *assoc_resp_ies __unused, size_t assoc_resp_ie_len __unused)
++{
++	lck_mtx_lock(&s8_lock);
++	if (status == 0) {
++		s8.state = S8_STATE_RUN;
++		s8.assoc_result = 0u;
++		s8.assoc_status = 0u;
++		if (bssid != NULL) {
++			memcpy(s8.cur_bssid, bssid, 6u);
++		}
++		if (mhz != 0u) {
++			s8.cur_mhz = mhz;
++		}
++	} else {
++		s8.state = S8_STATE_INIT;
++		s8.assoc_result = (uint32_t)status;
++		s8.assoc_status = (uint32_t)status;
++	}
++	lck_mtx_unlock(&s8_lock);
++
++	if (s8.ifp == NULL) {
++		return;
++	}
++	if (status == 0) {
++		ifnet_set_flags(s8.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		s8_post_event(M_SSID_CHANGED, NULL, 0);
++		s8_post_event(M_BSSID_CHANGED, NULL, 0);
++		s8_post_event(M_ASSOC_DONE, NULL, 0);
++		s8_post_event(M_LINK_CHANGED, NULL, 0);
++		s8_post_link_event(KEV_DL_LINK_ON);
++	} else {
++		s8_post_event(M_ASSOC_DONE, NULL, 0);
++		s8_post_event(M_LINK_CHANGED, NULL, 0);
++	}
++}
++
++void
++sweet80211_deauth_ind(uint16_t reason)
++{
++	lck_mtx_lock(&s8_lock);
++	bool was_up = (s8.state == S8_STATE_RUN);
++	s8.state = S8_STATE_INIT;
++	s8.assoc_status = reason;
++	lck_mtx_unlock(&s8_lock);
++
++	if (s8.ifp == NULL) {
++		return;
++	}
++	s8_post_event(M_DEAUTH_RECEIVED, NULL, 0);
++	if (was_up) {
++		s8_post_event(M_LINK_CHANGED, NULL, 0);
++		s8_post_link_event(KEV_DL_LINK_OFF);
++	}
++}
++
++void
++sweet80211_rx_eth(const uint8_t *frame, size_t len)
++{
++	if (s8.ifp == NULL || frame == NULL || len < ETHER_HDR_LEN || len > (ETHERMTU + ETHER_HDR_LEN + 4u)) {
++		return;
++	}
++	mbuf_t m = NULL;
++	unsigned int maxchunks = 1u;
++	if (mbuf_allocpacket(MBUF_DONTWAIT, len, &maxchunks, &m) != 0 || m == NULL) {
++		s8.rx_errs++;
++		return;
++	}
++	uint8_t *dst = (uint8_t *)mbuf_data(m);
++	memcpy(dst, frame, len);
++	mbuf_setlen(m, len);
++	mbuf_pkthdr_setlen(m, len);
++	mbuf_pkthdr_setrcvif(m, s8.ifp);
++	mbuf_pkthdr_setheader(m, dst);
++	mbuf_adj(m, ETHER_HDR_LEN);
++
++	bpf_tap_in(s8.ifp, DLT_EN10MB, m, dst, ETHER_HDR_LEN);
++
++	struct ifnet_stat_increment_param st;
++	bzero(&st, sizeof(st));
++	st.packets_in = 1u;
++	st.bytes_in = (uint32_t)len;
++	errno_t err = ifnet_input(s8.ifp, m, &st);
++	if (err == 0) {
++		s8.rx_pkts++;
++	} else {
++		s8.rx_errs++;
++		mbuf_freem(m);
++	}
++}
++
++static uint32_t
++s8_mhz_to_chan(uint16_t mhz)
++{
++	if (mhz == 2484u) {
++		return 14u;
++	}
++	if (mhz > 4900u) {
++		return (uint32_t)((mhz - 5000u) / 5u);
++	}
++	if (mhz >= 2412u) {
++		return (uint32_t)((mhz - 2407u) / 5u);
++	}
++	return 1u;
 +}
 +
 +static int
@@ -2831,7 +4232,7 @@ new file mode 100644
 +	bool g5 = b->mhz > 4900;
 +	r->version = 1;
 +	r->ch_version = 1;
-+	r->ch_channel = b->mhz == 2484 ? 14 : (g5 ? (b->mhz - 5000u) / 5u : (b->mhz - 2407u) / 5u);
++	r->ch_channel = s8_mhz_to_chan(b->mhz);
 +	r->ch_flags = (g5 ? C_FLAG_5GHZ : C_FLAG_2GHZ) | C_FLAG_20MHZ | C_FLAG_ACTIVE;
 +	r->unk = 1;
 +	r->noise = b->noise;
@@ -2875,8 +4276,23 @@ new file mode 100644
 +{
 +	switch (req->type) {
 +	case IOC_CARD_CAPABILITIES: {
-+		uint32_t v = 1;
-+		return s8_reply(req, &v, sizeof(v));
++		struct {
++			uint32_t version;
++			uint8_t  cap[14];
++		} d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		/* WEP | TKIP | AES_CCM */
++		d.cap[0] = 0x0Bu;
++		/* SHSLOT | SHPREAMBLE | TKIPMIC | WPA1 | WPA2 | WPA */
++		d.cap[1] = 0xF6u;
++		d.cap[2] = 0xFFu;
++		d.cap[3] = 0x2Bu;
++		d.cap[4] = 0xADu;
++		d.cap[5] = 0x8Cu;
++		d.cap[6] = 0x8Cu;
++		d.cap[7] = 0x84u;
++		return s8_reply(req, &d, sizeof(d));
 +	}
 +	case IOC_DRIVER_VERSION:
 +		return s8_reply_string(req, begonia_wlan_is_ready() ?
@@ -2889,11 +4305,12 @@ new file mode 100644
 +		return s8_reply(req, d, sizeof(d));
 +	}
 +	case IOC_STATE:
-+		return s8_reply_u32(req, 0);    /* APPLE80211_S_INIT */
++		return s8_reply_u32(req, s8.state);
 +	case IOC_OP_MODE:
 +		return s8_reply_u32(req, OPMODE_STA);
 +	case IOC_PHY_MODE: {
-+		uint32_t d[3] = { 1, PHY_11A | PHY_11B | PHY_11G | PHY_11N | PHY_11AC, 0 };
++		uint32_t active = (s8.state == S8_STATE_RUN) ? PHY_11N : 0u;
++		uint32_t d[3] = { 1, PHY_11A | PHY_11B | PHY_11G | PHY_11N | PHY_11AC, active };
 +		return s8_reply(req, d, sizeof(d));
 +	}
 +	case IOC_LOCALE:
@@ -2932,17 +4349,328 @@ new file mode 100644
 +	}
 +	case IOC_SCAN_RESULT:
 +		return s8_real_result(req);
-+	case IOC_SSID:
-+	case IOC_BSSID:
-+	case IOC_CHANNEL:
-+	case IOC_RSSI:
-+	case IOC_NOISE:
-+	case IOC_RATE:
-+	case IOC_TXPOWER:
-+		return ENXIO;
++	case IOC_AUTH_TYPE: {
++		uint32_t d[3] = { 1, s8.auth_lower ? s8.auth_lower : 1u, s8.auth_upper };
++		return s8_reply(req, d, sizeof(d));
++	}
++	case IOC_ASSOCIATE_RESULT:
++		return s8_reply_u32(req, s8.assoc_result);
++	case IOC_ASSOCIATION_STATUS:
++		return s8_reply_u32(req, s8.assoc_status);
++	case IOC_RSN_IE: {
++		if (s8.cur_rsn_ie_len == 0) {
++			return ENXIO;
++		}
++		struct {
++			uint32_t version;
++			uint16_t len;
++			uint8_t  ie[258];
++		} __attribute__((packed)) d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		d.len = MIN(s8.cur_rsn_ie_len, (uint16_t)sizeof(d.ie));
++		memcpy(d.ie, s8.cur_rsn_ie, d.len);
++		return s8_reply(req, &d, sizeof(d));
++	}
++	case IOC_AP_IE_LIST: {
++		if (s8.cur_ap_ie_len == 0) {
++			return ENXIO;
++		}
++		struct {
++			uint32_t version;
++			uint32_t len;
++			uint8_t  ie[SWEET_WLAN_IE_MAX];
++		} *d = kalloc_data(sizeof(*d), Z_WAITOK | Z_ZERO);
++		if (d == NULL) {
++			return ENOMEM;
++		}
++		d->version = 1u;
++		d->len = MIN(s8.cur_ap_ie_len, (uint16_t)sizeof(d->ie));
++		memcpy(d->ie, s8.cur_ap_ie, d->len);
++		int err = s8_reply(req, d, (uint32_t)(8u + d->len));
++		kfree_data(d, sizeof(*d));
++		return err;
++	}
++	case IOC_SSID: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		if (req->len == 32u) {
++			return s8_reply(req, s8.cur_ssid, s8.cur_ssid_len);
++		}
++		struct {
++			uint32_t version;
++			uint32_t len;
++			uint8_t  ssid[32];
++		} d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		d.len = s8.cur_ssid_len;
++		memcpy(d.ssid, s8.cur_ssid, s8.cur_ssid_len);
++		return s8_reply(req, &d, sizeof(d));
++	}
++	case IOC_BSSID: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		if (req->len == 6u) {
++			return s8_reply(req, s8.cur_bssid, 6u);
++		}
++		struct {
++			uint32_t version;
++			uint8_t  bssid[6];
++			uint8_t  pad[2];
++		} d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		memcpy(d.bssid, s8.cur_bssid, 6u);
++		return s8_reply(req, &d, sizeof(d));
++	}
++	case IOC_CHANNEL: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		bool g5 = s8.cur_mhz > 4900u;
++		uint32_t d[3] = {
++			1u,
++			s8_mhz_to_chan(s8.cur_mhz),
++			(g5 ? C_FLAG_5GHZ : C_FLAG_2GHZ) | C_FLAG_20MHZ | C_FLAG_ACTIVE,
++		};
++		return s8_reply(req, d, sizeof(d));
++	}
++	case IOC_RSSI: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		struct {
++			uint32_t version;
++			uint32_t num_radios;
++			uint32_t unit;
++			int32_t  rssi[4];
++			int32_t  agg;
++			int32_t  rssi_ext[4];
++			int32_t  agg_ext;
++		} d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		d.num_radios = 1u;
++		d.unit = 1u; /* dBm */
++		d.rssi[0] = s8.cur_rssi;
++		d.agg = s8.cur_rssi;
++		return s8_reply(req, &d, sizeof(d));
++	}
++	case IOC_NOISE: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		struct {
++			uint32_t version;
++			uint32_t num_radios;
++			uint32_t unit;
++			int32_t  noise[4];
++			int32_t  agg;
++			int32_t  noise_ext[4];
++			int32_t  agg_ext;
++		} d;
++		bzero(&d, sizeof(d));
++		d.version = 1u;
++		d.num_radios = 1u;
++		d.unit = 1u;
++		d.noise[0] = s8.cur_noise;
++		d.agg = s8.cur_noise;
++		return s8_reply(req, &d, sizeof(d));
++	}
++	case IOC_RATE: {
++		if (s8.state != S8_STATE_RUN) {
++			return ENXIO;
++		}
++		uint32_t d[6] = { 1u, 1u, 65u, 0u, 0u, 0u };
++		req->val = 65;
++		return s8_reply(req, d, sizeof(d));
++	}
++	case IOC_TXPOWER: {
++		uint32_t d[3] = { 1u, 1u, 20u };
++		req->val = 20;
++		return s8_reply(req, d, sizeof(d));
++	}
++	case IOC_POWERSAVE:
++		return s8_reply_u32(req, 0u);
++	case IOC_PROTMODE: {
++		uint32_t d[3] = { 1u, 1u, 2347u };
++		return s8_reply(req, d, sizeof(d));
++	}
++	case IOC_STATS: {
++		uint32_t d[5] = { 1u, s8.tx_pkts, s8.tx_errs, s8.rx_pkts, s8.rx_errs };
++		return s8_reply(req, d, sizeof(d));
++	}
 +	default:
 +		return EOPNOTSUPP;
 +	}
++}
++
++static int
++s8_handle_associate(struct sweet80211_req *req)
++{
++	if (!s8.power || !begonia_wlan_is_ready()) {
++		return ENXIO;
++	}
++	if (req->data == 0 || req->len < 54u) {
++		return EINVAL;
++	}
++	struct s8_assoc_data *ad = kalloc_data(sizeof(*ad), Z_WAITOK | Z_ZERO);
++	if (ad == NULL) {
++		return ENOMEM;
++	}
++	uint32_t cplen = MIN(req->len, (uint32_t)sizeof(*ad));
++	int err = copyin((user_addr_t)req->data, ad, cplen);
++	if (err != 0) {
++		kfree_data(ad, sizeof(*ad));
++		return err;
++	}
++
++	uint8_t slen = (uint8_t)MIN(ad->ad_ssid_len, 32u);
++	if (ad->ad_ssid_len > 32u) {
++		const uint8_t *raw = (const uint8_t *)ad;
++		printf("SWEET 80211: IOC_ASSOCIATE raw0..31="
++		    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x "
++		    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
++		    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
++		    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
++		    raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
++		    raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]);
++	}
++	bool bssid_given = (ad->ad_bssid[0] | ad->ad_bssid[1] | ad->ad_bssid[2] |
++	                    ad->ad_bssid[3] | ad->ad_bssid[4] | ad->ad_bssid[5]) != 0u;
++	printf("SWEET 80211: IOC_ASSOCIATE len=%u ver=%u mode=%u auth=%#x/%#x ssid=\"%.*s\" "
++	    "bssid=%02x:%02x:%02x:%02x:%02x:%02x rsn_len=%u\n",
++	    req->len, ad->version, ad->ad_mode, ad->ad_auth_lower, ad->ad_auth_upper,
++	    (int)slen, (const char *)ad->ad_ssid,
++	    ad->ad_bssid[0], ad->ad_bssid[1], ad->ad_bssid[2],
++	    ad->ad_bssid[3], ad->ad_bssid[4], ad->ad_bssid[5],
++	    ad->ad_rsn_ie_len);
++
++	/* Find matching BSS in CONNAC scan cache (by BSSID first, else strongest matching SSID) */
++	struct sweet_wlan_bss *cand = kalloc_data(sizeof(*cand), Z_WAITOK | Z_ZERO);
++	struct sweet_wlan_bss *best = kalloc_data(sizeof(*best), Z_WAITOK | Z_ZERO);
++	bool found = false;
++	if (cand != NULL && best != NULL) {
++		for (unsigned i = 0; i < 32u; i++) {
++			if (begonia_wlan_bss_get(i, cand) != 0) {
++				break;
++			}
++			if (bssid_given && memcmp(cand->bssid, ad->ad_bssid, 6u) == 0) {
++				*best = *cand;
++				found = true;
++				break;
++			}
++			if (slen > 0u && cand->ssid_len == slen &&
++			    memcmp(cand->ssid, ad->ad_ssid, slen) == 0) {
++				if (!found || cand->rssi > best->rssi) {
++					*best = *cand;
++					found = true;
++				}
++			}
++		}
++	}
++	if (cand != NULL) {
++		kfree_data(cand, sizeof(*cand));
++	}
++	if (!found || best == NULL) {
++		if (best != NULL) {
++			kfree_data(best, sizeof(*best));
++		}
++		kfree_data(ad, sizeof(*ad));
++		printf("SWEET 80211: IOC_ASSOCIATE target BSS not found in scan cache\n");
++		return ENOENT;
++	}
++
++	struct sweet_wlan_assoc_req areq;
++	bzero(&areq, sizeof(areq));
++	memcpy(areq.bssid, best->bssid, 6u);
++	memcpy(areq.mac, s8.mac, 6u);
++	areq.mhz = best->mhz;
++	areq.beacon_int = best->beacon_int;
++	areq.cap = best->cap;
++	areq.auth_lower = ad->ad_auth_lower ? ad->ad_auth_lower : 1u;
++	areq.auth_upper = ad->ad_auth_upper;
++	areq.ssid_len = slen > 0u ? slen : best->ssid_len;
++	memcpy(areq.ssid, slen > 0u ? ad->ad_ssid : best->ssid, areq.ssid_len);
++	if (cplen > 206u && ad->ad_rsn_ie_len >= 2u) {
++		uint16_t rl = MIN(ad->ad_rsn_ie_len, (uint16_t)258u);
++		if (rl > (uint16_t)(cplen - 206u)) {
++			rl = (uint16_t)(cplen - 206u);
++		}
++		areq.rsn_ie_len = rl;
++		memcpy(areq.rsn_ie, ad->ad_rsn_ie, rl);
++	}
++
++	lck_mtx_lock(&s8_lock);
++	s8.state = S8_STATE_AUTH;
++	s8.auth_lower = areq.auth_lower;
++	s8.auth_upper = areq.auth_upper;
++	s8.assoc_result = 0u;
++	s8.assoc_status = 0u;
++	memcpy(s8.cur_bssid, best->bssid, 6u);
++	s8.cur_ssid_len = areq.ssid_len;
++	memcpy(s8.cur_ssid, areq.ssid, 32u);
++	s8.cur_mhz = best->mhz;
++	s8.cur_rssi = best->rssi;
++	s8.cur_noise = best->noise;
++	s8.cur_rsn_ie_len = areq.rsn_ie_len;
++	memcpy(s8.cur_rsn_ie, areq.rsn_ie, areq.rsn_ie_len);
++	s8.cur_ap_ie_len = MIN(best->ie_len, (uint16_t)sizeof(s8.cur_ap_ie));
++	memcpy(s8.cur_ap_ie, best->ie, s8.cur_ap_ie_len);
++	lck_mtx_unlock(&s8_lock);
++
++	kfree_data(best, sizeof(*best));
++	kfree_data(ad, sizeof(*ad));
++
++	return begonia_wlan_associate(&areq);
++}
++
++static int
++s8_handle_cipher_key(struct sweet80211_req *req)
++{
++	if (req->data == 0 || req->len < 48u) {
++		return EINVAL;
++	}
++	struct s8_apple_key k;
++	bzero(&k, sizeof(k));
++	uint32_t cplen = MIN(req->len, (uint32_t)sizeof(k));
++	int err = copyin((user_addr_t)req->data, &k, cplen);
++	if (err != 0) {
++		return err;
++	}
++	printf("SWEET 80211: IOC_CIPHER_KEY len=%u val=%d cipher=%u klen=%u flags=%#x idx=%u "
++	    "ea=%02x:%02x:%02x:%02x:%02x:%02x\n",
++	    req->len, req->val, k.key_cipher_type, k.key_len, k.key_flags, k.key_index,
++	    k.key_ea[0], k.key_ea[1], k.key_ea[2], k.key_ea[3], k.key_ea[4], k.key_ea[5]);
++
++	struct sweet_wlan_key_req kr;
++	bzero(&kr, sizeof(kr));
++	kr.add = (k.key_cipher_type != 0u && k.key_len > 0u) ? 1u : 0u;
++	/* Pairwise if UNICAST or TX flag set (or req->val == 1 and not MULTICAST) */
++	if (k.key_flags & S8_KEY_FLAG_MULTICAST) {
++		kr.pairwise = 0u;
++	} else if ((k.key_flags & (S8_KEY_FLAG_UNICAST | S8_KEY_FLAG_TX)) != 0u || req->val == 1) {
++		kr.pairwise = 1u;
++	} else {
++		kr.pairwise = 0u;
++	}
++	kr.cipher = (uint8_t)k.key_cipher_type;
++	kr.key_idx = (uint8_t)k.key_index;
++	kr.key_len = (uint8_t)MIN(k.key_len, 32u);
++	memcpy(kr.key, k.key, kr.key_len);
++	if (cplen >= 98u) {
++		kr.rsc_len = (uint8_t)MIN(k.key_rsc_len, 8u);
++		memcpy(kr.rsc, k.key_rsc, kr.rsc_len);
++		memcpy(kr.peer, k.key_ea, 6u);
++	}
++	err = begonia_wlan_set_key(&kr);
++	if (err == 0 && kr.add) {
++		s8_post_event(M_RSN_HANDSHAKE_DONE, NULL, 0);
++	}
++	return err;
 +}
 +
 +static int
@@ -2962,6 +4690,11 @@ new file mode 100644
 +		}
 +		if (on != s8.power) {
 +			s8.power = on;
++			if (!on && s8.state != S8_STATE_INIT) {
++				(void)begonia_wlan_disassociate();
++				s8.state = S8_STATE_INIT;
++				s8_post_link_event(KEV_DL_LINK_OFF);
++			}
 +			printf("SWEET 80211: radio %s (%s)\n", on ? "on" : "off",
 +			    begonia_wlan_is_ready() ? "MT6785 CONNAC" : "stand-in");
 +			s8_post_event(M_POWER_CHANGED, NULL, 0);
@@ -2991,24 +4724,43 @@ new file mode 100644
 +		}
 +		return 0;
 +	}
-+	case IOC_DISASSOCIATE:
-+		return 0;
-+	case IOC_ASSOCIATE: {
-+		uint8_t raw[64];
-+		bzero(raw, sizeof(raw));
-+		uint32_t cp = MIN(req->len, (uint32_t)sizeof(raw));
-+		if (req->data != 0 && cp > 0 && copyin((user_addr_t)req->data, raw, cp) == 0) {
-+			printf("SWEET 80211: IOC_ASSOCIATE len=%u val=%d hdr="
-+			    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-+			    req->len, req->val,
-+			    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-+			    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-+			printf("SWEET 80211: IOC_ASSOCIATE +16..47="
-+			    "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-+			    raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-+			    raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]);
++	case IOC_AUTH_TYPE: {
++		uint32_t d[3] = { 0 };
++		if (req->data != 0 && req->len >= 12 &&
++		    copyin((user_addr_t)req->data, d, sizeof(d)) == 0) {
++			s8.auth_lower = d[1];
++			s8.auth_upper = d[2];
 +		}
-+		return ENXIO;
++		return 0;
++	}
++	case IOC_RSN_IE: {
++		struct {
++			uint32_t version;
++			uint16_t len;
++			uint8_t  ie[258];
++		} __attribute__((packed)) d;
++		bzero(&d, sizeof(d));
++		if (req->data != 0 && req->len >= 6 &&
++		    copyin((user_addr_t)req->data, &d, MIN(req->len, (uint32_t)sizeof(d))) == 0) {
++			s8.cur_rsn_ie_len = MIN(d.len, (uint16_t)sizeof(d.ie));
++			memcpy(s8.cur_rsn_ie, d.ie, s8.cur_rsn_ie_len);
++		}
++		return 0;
++	}
++	case IOC_CIPHER_KEY:
++		return s8_handle_cipher_key(req);
++	case IOC_ASSOCIATE:
++		return s8_handle_associate(req);
++	case IOC_DISASSOCIATE:
++	case IOC_DEAUTH: {
++		bool was_up = (s8.state == S8_STATE_RUN);
++		s8.state = S8_STATE_INIT;
++		(void)begonia_wlan_disassociate();
++		if (was_up) {
++			s8_post_event(M_LINK_CHANGED, NULL, 0);
++			s8_post_link_event(KEV_DL_LINK_OFF);
++		}
++		return 0;
 +	}
 +	default:
 +		return 0;
@@ -3037,7 +4789,7 @@ new file mode 100644
 +		ifmr->ifm_current = media;
 +		ifmr->ifm_active = media;
 +		ifmr->ifm_mask = 0;
-+		ifmr->ifm_status = IFM_AVALID;
++		ifmr->ifm_status = IFM_AVALID | ((s8.state == S8_STATE_RUN) ? IFM_ACTIVE : 0);
 +		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
 +			ifmr->ifm_count = 1;
 +			return copyout(&media, list, sizeof(media));
@@ -3054,7 +4806,7 @@ new file mode 100644
 +	}
 +	case SIOCSIFADDR:
 +	case SIOCAIFADDR:
-+		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 +		return 0;
 +	case SIOCSIFFLAGS:
 +	case SIOCADDMULTI:
@@ -3071,8 +4823,36 @@ new file mode 100644
 +static errno_t
 +sweet80211_if_output(ifnet_t ifp, mbuf_t m)
 +{
++	if (m == NULL) {
++		return 0;
++	}
++	size_t len = mbuf_pkthdr_len(m);
++	if (len < ETHER_HDR_LEN || len > (ETHERMTU + ETHER_HDR_LEN + 4u) ||
++	    s8.state != S8_STATE_RUN) {
++		mbuf_freem(m);
++		s8.tx_errs++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		return 0;
++	}
++	lck_mtx_lock(&s8_tx_lock);
++	if (mbuf_copydata(m, 0, len, s8_tx_buf) != 0) {
++		lck_mtx_unlock(&s8_tx_lock);
++		mbuf_freem(m);
++		s8.tx_errs++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		return 0;
++	}
++	bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
++	int err = begonia_wlan_tx_eth(s8_tx_buf, len);
++	lck_mtx_unlock(&s8_tx_lock);
 +	mbuf_freem(m);
-+	ifnet_stat_increment_out(ifp, 0, 0, 1);
++	if (err == 0) {
++		s8.tx_pkts++;
++		ifnet_stat_increment_out(ifp, 1, (uint32_t)len, 0);
++	} else {
++		s8.tx_errs++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++	}
 +	return 0;
 +}
 +
@@ -3156,7 +4936,7 @@ new file mode 100644
 +	ifnet_set_addrlen(s8.ifp, ETHER_ADDR_LEN);
 +	ifnet_set_hdrlen(s8.ifp, sizeof(struct ether_header));
 +	ifnet_set_mtu(s8.ifp, ETHERMTU);
-+	ifnet_set_flags(s8.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	ifnet_set_flags(s8.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING, 0xffff);
 +	if (ifnet_attach(s8.ifp, NULL) != 0) {
 +		printf("SWEET 80211: ifnet_attach failed\n");
 +		s8.ifp = NULL;
